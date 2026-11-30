@@ -36,6 +36,13 @@ jobs:
       - name: Build package
         run: poetry build
 
+      - name: Check the built wheel installs and serves MCP
+        run: |
+          python -m venv /tmp/wheel-env
+          /tmp/wheel-env/bin/pip install "$(ls dist/*.whl)[postgresql,oauth]"
+          /tmp/wheel-env/bin/pip check
+          /tmp/wheel-env/bin/python tests/smoke/installed_wheel.py
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
