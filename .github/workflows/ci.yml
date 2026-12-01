@@ -95,6 +95,51 @@ jobs:
       - name: Run tests
         run: poetry run pytest tests/ -q --tb=short
 
+  test-installed-wheel:
+    # The jobs above run from the Poetry environment. This one installs the
+    # built wheel the way a user does, so wrong dependency metadata (an
+    # uncapped mcp, an extra that installs nothing) fails here, not after a release.
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build the wheel
+        run: |
+          python -m pip install build
+          python -m build --wheel
+
+      - name: Install the wheel with its extras into a clean environment
+        run: |
+          python -m venv /tmp/wheel-env
+          /tmp/wheel-env/bin/pip install "$(ls dist/*.whl)[postgresql,oauth]"
+          /tmp/wheel-env/bin/pip check
+
+      - name: Start the MCP server on SQLite
+        run: /tmp/wheel-env/bin/python tests/smoke/installed_wheel.py
+
+      - name: Start the MCP server on PostgreSQL
+        env:
+          TOPDOWN_BACKEND: postgresql
+          TOPDOWN_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+        run: /tmp/wheel-env/bin/python tests/smoke/installed_wheel.py
+
   lint:
     runs-on: ubuntu-latest
     steps:
