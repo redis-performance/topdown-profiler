@@ -274,3 +274,38 @@ def test_cli_export_import_round_trip(tmp_path):
 
     cpu_doc = runner.invoke(app, ["export", "-r", "r-cpu", "--db", str(source)])
     assert json.loads(cpu_doc.stdout)["samples"][0]["cpu"] == 7
+
+
+def test_failed_sample_insert_leaves_nothing_and_retry_succeeds(backend, monkeypatch):  # noqa: F811
+    original = backend.insert_samples
+    calls = []
+
+    def fail_once(samples):
+        calls.append(len(samples))
+        if len(calls) == 1:
+            original(samples[:1])  # part of the rows reach the open transaction first
+            raise RuntimeError("disk full")
+        return original(samples)
+
+    monkeypatch.setattr(backend, "insert_samples", fail_once)
+    with pytest.raises(RuntimeError, match="disk full"):
+        import_run(backend, _document())
+    assert backend.list_runs() == []
+
+    retry = import_run(backend, _document())
+    assert retry["duplicate"] is False and retry["samples"] == 2
+    assert len(backend.get_samples(retry["run_id"])) == 2
+    assert import_run(backend, _document())["duplicate"] is True
+
+
+def test_partial_run_with_same_hash_is_replaced(backend):  # noqa: F811
+    doc = _document()
+    digest = transfer.document_sha256(validate_document(doc))
+    partial = Run(process_name="redis-server", labels={"import_sha256": digest, "imported": "true"})
+    backend.insert_run(partial)
+    backend.insert_samples([Sample(run_id=partial.run_id, timestamp=1.0, metric_name="Backend_Bound", value=40.0)])
+
+    result = import_run(backend, doc)
+    assert result["duplicate"] is False and result["samples"] == 2
+    assert backend.get_run(partial.run_id) is None
+    assert [r.run_id for r in backend.list_runs()] == [result["run_id"]]

@@ -104,6 +104,13 @@ class SQLiteBackend(SqlNodeQueries, StorageBackend):
         conn.commit()
         return len(samples)
 
+    def delete_run(self, run_id: str) -> None:
+        conn = self._get_conn()
+        # A failed executemany leaves its earlier rows in the open transaction.
+        conn.rollback()
+        conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+        conn.commit()
+
     def get_run(self, run_id: str) -> Run | None:
         conn = self._get_conn()
         row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()

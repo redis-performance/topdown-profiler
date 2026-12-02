@@ -281,3 +281,132 @@ async def test_hosted_http_end_to_end_with_tenant_header(env, tmp_path):
         assert a["run_id"] in listed and b["run_id"] in listed  # reads are not tenant-restricted
         bottlenecks = await call(port, "team-a", "query_bottlenecks", {"labels": {"tenant": "team-a"}})
         assert a["run_id"] in bottlenecks and "Core_Bound" in bottlenecks
+
+
+FAKE_PASSWORD = "hunter2-Secret"
+FAKE_DSN = f"postgresql://topdown:{FAKE_PASSWORD}@db.example.org:5432/topdown"
+
+STORAGE_TOOLS = {
+    "list_profiling_runs": {},
+    "query_bottlenecks": {},
+    "query_by_bottleneck": {"metric_name": "DRAM_Bound"},
+    "get_funnel": {"run_id": "r"},
+    "compare_funnel": {"run_id_a": "a", "run_id_b": "b"},
+    "compare_runs": {"run_id_a": "a", "run_id_b": "b"},
+    "compare_by_labels": {"label_a": {"a": "1"}, "label_b": {"b": "2"}},
+}
+
+
+def _text(response):
+    content = response[0] if isinstance(response, tuple) else response
+    return content[0].text
+
+
+@pytest.fixture
+def broken_storage(env):
+    def fail():
+        raise RuntimeError(f'connection to "{FAKE_DSN}" failed: password={FAKE_PASSWORD} rejected')
+
+    env.setattr(server, "_get_backend", fail)
+    return env
+
+
+@pytest.mark.asyncio
+async def test_hosted_hides_unexpected_errors(broken_storage, caplog):
+    target = server.build_server("hosted")
+    assert set(STORAGE_TOOLS) | {"import_topdown_run", "explain_metric"} == HOSTED
+    with caplog.at_level("ERROR", logger="topdown.mcp_server"):
+        for name, arguments in STORAGE_TOOLS.items():
+            text = _text(await target.call_tool(name, arguments))
+            assert FAKE_PASSWORD not in text and "db.example.org" not in text, name
+            assert text.startswith("Internal error; the operator can find details in the server log under reference ")
+        contents = await target.read_resource("topdown://runs/abc/tree")
+        resource = list(contents)[0].content
+        assert resource.startswith("Internal error") and FAKE_PASSWORD not in resource
+    logged = caplog.text
+    assert FAKE_PASSWORD not in logged
+    assert "postgresql://topdown:***@db.example.org" in logged and "password=***" in logged
+    reference = resource.rsplit(" ", 1)[-1].rstrip(".")
+    assert f"(reference {reference})" in logged
+
+
+@pytest.mark.asyncio
+async def test_hosted_import_hides_storage_errors(broken_storage, tmp_path):
+    target = server.build_server("hosted")
+    result = _result(await target.call_tool("import_topdown_run", {"run": _exported(tmp_path)}))
+    assert result == {"error": "Import failed: the server's storage is unavailable."}
+
+
+@pytest.mark.asyncio
+async def test_full_profile_error_behaviour_is_unchanged(broken_storage):
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    with pytest.raises(ToolError, match=FAKE_PASSWORD):
+        await server.build_server("full").call_tool("list_profiling_runs", {})
+
+
+@pytest.mark.asyncio
+async def test_hosted_expected_errors_keep_their_messages(env):
+    target = server.build_server("hosted")
+    assert _text(await target.call_tool("get_funnel", {"run_id": "missing"})) == "Run 'missing' not found."
+    assert "Unknown metric" in _text(await target.call_tool("explain_metric", {"metric_name": "Nope"}))
+    invalid = _result(await target.call_tool("import_topdown_run", {"run": {"format": "x"}}))
+    assert invalid["error"].startswith("Invalid topdown-run document")
+
+
+@pytest.mark.asyncio
+async def test_hosted_resources_do_not_read_the_host(env):
+    hosted = server.build_server("hosted")
+    assert {str(r.uri) for r in await hosted.list_resources()} == {"topdown://methodology"}
+    assert {t.uriTemplate for t in await hosted.list_resource_templates()} == {"topdown://runs/{run_id}/tree"}
+    full = server.build_server("full")
+    assert "topdown://metrics" in {str(r.uri) for r in await full.list_resources()}
+
+
+@pytest.mark.asyncio
+async def test_hosted_guidance_names_no_unregistered_tools(env, tmp_path):
+    from topdown.storage.models import Run
+
+    db = SQLiteBackend(tmp_path / "server.db")
+    db.initialize()
+    db.insert_run(Run(run_id="apple-run", process_name="p", labels={"collector": "apple"}))
+    db.insert_run(Run(run_id="stax-run", process_name="p", labels={"collector": "stax"}))
+    db.close()
+    hosted = server.build_server("hosted")
+    registered = {tool.name for tool in await hosted.list_tools()}
+    every_tool = FULL
+    for run_id in ("apple-run", "stax-run"):
+        text = _text(await hosted.call_tool("get_funnel", {"run_id": run_id}))
+        assert "native Apple or Stax" in text
+        assert not [name for name in every_tool - registered if name in text]
+    full = _text(await server.build_server("full").call_tool("get_funnel", {"run_id": "apple-run"}))
+    assert "query_apple_result" in full
+
+
+def test_redact():
+    assert server.redact(f"x {FAKE_DSN} y") == "x postgresql://topdown:***@db.example.org:5432/topdown y"
+    assert server.redact("postgres://u:p%40ss@h/d") == "postgres://u:***@h/d"
+    assert server.redact("host=h password='a b' user=u") == "host=h password=*** user=u"
+    assert server.redact("postgresql://u@h/d and postgresql://h/d") == "postgresql://u@h/d and postgresql://h/d"
+
+
+def test_log_redaction_covers_messages_and_tracebacks(caplog):
+    import logging
+
+    previous = logging.getLogRecordFactory()
+    try:
+        server.install_log_redaction()
+        server.install_log_redaction()  # idempotent
+        log = logging.getLogger("tests.redaction")
+        with caplog.at_level("INFO", logger="tests.redaction"):
+            log.info("connecting to %s", FAKE_DSN)
+            try:
+                raise RuntimeError(f"failed: {FAKE_DSN}")
+            except RuntimeError:
+                log.exception("boom")
+            log.info('%s - "%s %s HTTP/%s" %d', "127.0.0.1:1", "POST", "/mcp", "1.1", 200)
+        assert FAKE_PASSWORD not in caplog.text
+        assert caplog.text.count("topdown:***@") == 2
+        assert caplog.records[-1].args == ("127.0.0.1:1", "POST", "/mcp", "1.1", 200)
+    finally:
+        logging.setLogRecordFactory(previous)

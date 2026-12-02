@@ -10,9 +10,14 @@ Auth modes (via TOPDOWN_AUTH_MODE env var):
 """
 
 
+import contextvars
+import functools
+import inspect
 import logging
 import os
 import re
+import traceback
+import uuid
 from typing import Any, Literal
 
 from mcp.server.fastmcp import Context, FastMCP
@@ -171,7 +176,89 @@ def _get_backend():
     return get_backend(config)
 
 
+# True while a hosted-profile tool or resource runs, so shared helpers do not name unregistered tools.
+_HOSTED_CALL = contextvars.ContextVar("topdown_hosted_call", default=False)
+_URL_PASSWORD = re.compile(r"(?i)\b(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]*:)[^@\s]*@")
+_KEYWORD_PASSWORD = re.compile(r"(?i)\b(password\s*=\s*)('(?:[^'\\]|\\.)*'|\S+)")
+INTERNAL_ERROR = "Internal error; the operator can find details in the server log under reference {ref}."
+
+
+def redact(text: str) -> str:
+    """Remove passwords from PostgreSQL URLs (user:password@) and keyword DSNs (password=...)."""
+    return _KEYWORD_PASSWORD.sub(r"\1***", _URL_PASSWORD.sub(r"\1***@", text))
+
+
+def install_log_redaction() -> None:
+    """Redact DSN passwords from every log record, including formatted tracebacks.
+
+    Records without a password are left untouched (uvicorn's access formatter needs its args).
+    """
+    previous = logging.getLogRecordFactory()
+    if getattr(previous, "_topdown_redacting", False):
+        return
+
+    def factory(*args, **kwargs):
+        record = previous(*args, **kwargs)
+        try:
+            message = record.getMessage()
+        except Exception:
+            return record
+        if record.exc_info:
+            text = "".join(traceback.format_exception(*record.exc_info))
+            if redact(text) != text:
+                message = f"{message}\n{text}"
+                record.exc_info, record.exc_text = None, None
+        redacted = redact(message)
+        if redacted != message:
+            record.msg, record.args = redacted, None
+        return record
+
+    factory._topdown_redacting = True
+    logging.setLogRecordFactory(factory)
+
+
+def _hosted(function):
+    """Run a tool/resource for remote callers: unexpected exceptions become a generic message.
+
+    The full traceback, passwords redacted, is logged under a short reference the caller sees.
+    """
+    returns_dict = inspect.signature(function).return_annotation in (dict, "dict")
+
+    def failure():
+        reference = uuid.uuid4().hex[:12]
+        logger.error("%s failed (reference %s):\n%s", function.__name__, reference, redact(traceback.format_exc()))
+        message = INTERNAL_ERROR.format(ref=reference)
+        return {"error": message} if returns_dict else message
+
+    if inspect.iscoroutinefunction(function):
+        @functools.wraps(function)
+        async def call_async(*args, **kwargs):
+            token = _HOSTED_CALL.set(True)
+            try:
+                return await function(*args, **kwargs)
+            except Exception:
+                return failure()
+            finally:
+                _HOSTED_CALL.reset(token)
+        return call_async
+
+    @functools.wraps(function)
+    def call(*args, **kwargs):
+        token = _HOSTED_CALL.set(True)
+        try:
+            return function(*args, **kwargs)
+        except Exception:
+            return failure()
+        finally:
+            _HOSTED_CALL.reset(token)
+    return call
+
+
 def _apple_run_guidance(*runs):
+    native = [run for run in runs if run.labels.get("collector") in ("stax", "apple")]
+    if native and _HOSTED_CALL.get():
+        return ("This run holds native Apple or Stax measurements, which this server's tools cannot analyse; "
+                "they analyse Linux slot-TMA runs only.")
     if any(run.labels.get("collector") == "stax" for run in runs):
         return ("This run contains Stax samples and scheduler intervals. Use query_stax_result, "
                 "get_stax_hotspots or get_stax_thread_waits; slot-TMA analysis and comparisons are unavailable.")
@@ -1151,14 +1238,18 @@ def _register_tools_and_resources(target: FastMCP, profile: str = "full"):
         (export_topdown_run, None),
         (import_topdown_run, None),
     ]
+    hosted = profile == "hosted"
     for function, capture in tools:
-        if profile == "hosted" and function.__name__ not in HOSTED_TOOLS:
+        if hosted and function.__name__ not in HOSTED_TOOLS:
             continue
+        if hosted:
+            function = _hosted(function)
         target.tool()(function if capture is None else worker(function, capture=capture))
-    # Resources
-    target.resource("topdown://runs/{run_id}/tree")(run_tree)
-    target.resource("topdown://metrics")(all_metrics)
-    target.resource("topdown://methodology")(methodology)
+    # Resources. topdown://metrics reads the server's /proc/cpuinfo, which says nothing about stored runs.
+    target.resource("topdown://runs/{run_id}/tree")(_hosted(run_tree) if hosted else run_tree)
+    if not hosted:
+        target.resource("topdown://metrics")(all_metrics)
+    target.resource("topdown://methodology")(_hosted(methodology) if hosted else methodology)
 
 
 def build_server(profile: str = "full", host: str = "localhost", port: int = 8000) -> FastMCP:
@@ -1174,6 +1265,8 @@ def run_server(transport: str = "stdio", host: str = "localhost", port: int = 80
     from topdown.mcp_runtime import run_stdio, serve_stdio
 
     profile = check_server_settings()
+    if profile == "hosted":
+        install_log_redaction()
     auth_config = AuthConfig.from_env()
 
     if transport == "http":

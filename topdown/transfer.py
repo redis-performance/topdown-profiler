@@ -256,10 +256,12 @@ def import_run(store, document, extra_labels: dict[str, str] | None = None) -> d
     digest = document_sha256(validated)
     source = validated["run"]
 
-    existing = store.list_runs(labels={LABEL_SHA256: digest, **extra}, limit=1)
-    if existing:
-        run = existing[0]
-        return _result(run, None, True, source["run_id"], store)
+    for existing in store.list_runs(labels={LABEL_SHA256: digest, **extra}, limit=10):
+        stored = _stored_sample_count(store, existing.run_id)
+        if stored == len(validated["samples"]):
+            return _result(existing, stored, True, source["run_id"])
+        # A partial run left by an interrupted import (e.g. a crash): replace it.
+        store.delete_run(existing.run_id)
 
     labels = {**source["labels"], **extra,
               LABEL_IMPORTED: "true", LABEL_SOURCE_RUN_ID: source["run_id"], LABEL_SHA256: digest}
@@ -274,13 +276,23 @@ def import_run(store, document, extra_labels: dict[str, str] | None = None) -> d
     )
     samples = [Sample(run_id=run.run_id, **row) for row in validated["samples"]]
     store.insert_run(run)
-    store.insert_samples(samples)
-    return _result(run, len(samples), False, source["run_id"], store)
+    try:
+        store.insert_samples(samples)
+    except BaseException:
+        # Run and samples commit separately; never leave a run that would answer later imports as a duplicate.
+        try:
+            store.delete_run(run.run_id)
+        except Exception:
+            pass
+        raise
+    return _result(run, len(samples), False, source["run_id"])
 
 
-def _result(run: Run, sample_count: int | None, duplicate: bool, source_run_id: str, store) -> dict:
-    if sample_count is None:
-        sample_count = sum(int(m.get("sample_count") or 0) for m in store.get_aggregated_metrics(run.run_id))
+def _stored_sample_count(store, run_id: str) -> int:
+    return sum(int(m.get("sample_count") or 0) for m in store.get_aggregated_metrics(run_id))
+
+
+def _result(run: Run, sample_count: int, duplicate: bool, source_run_id: str) -> dict:
     return {
         "run_id": run.run_id,
         "samples": sample_count,

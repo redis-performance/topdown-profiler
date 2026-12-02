@@ -636,7 +636,9 @@ most 128 labels and 200,000 samples) and rejects unknown fields. The importing
 side always assigns a new run ID and adds the labels `imported=true`,
 `source_run_id` (the original ID) and `import_sha256` (SHA-256 of the canonical
 run and samples). Importing the same document again returns the existing run
-with `duplicate: true`. The run keeps its original `started_at`, so widen
+with `duplicate: true`. If storing the samples fails, the new run is deleted;
+a stored run with the same hash but a different sample count (left by an
+interrupted import) is replaced rather than reported as a duplicate. The run keeps its original `started_at`, so widen
 `--last` / `last_hours` to list older runs. Apple and Stax runs cannot be
 exported; they keep their native documents.
 
@@ -650,6 +652,15 @@ process, profile the server host or read a server-side path (`collect_topdown`,
 every Apple and Stax tool, `export_topdown_run`) are not registered at all. The
 default profile, `full`, registers every tool; any other value stops the server
 at start-up.
+
+In the hosted profile an unexpected failure (for example, the database being
+unreachable) returns only `Internal error; the operator can find details in
+the server log under reference <id>`. The traceback is logged under that
+reference with passwords removed from `postgresql://user:password@` URLs and
+`password=` settings; the same redaction applies to every log line of a hosted
+server. Expected errors (run not found, invalid document, refused import) keep
+their messages. The `topdown://metrics` resource, which reads the server's
+`/proc/cpuinfo`, is not registered.
 
 ```bash
 TOPDOWN_MCP_PROFILE=hosted \
