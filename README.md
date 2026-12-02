@@ -621,7 +621,7 @@ is self-describing:
 
 ```json
 {"format": "topdown-run", "version": 1,
- "producer": {"name": "topdown-profiler", "version": "0.3.2"},
+ "producer": {"name": "topdown-profiler", "version": "0.3.3"},
  "run": {"run_id": "6914975b-...", "process_name": "redis-server", "level": 4,
          "system_wide": false, "started_at": "2026-12-02T01:21:12.576174+00:00",
          "ended_at": null, "duration_seconds": 30.1,
