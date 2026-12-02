@@ -72,14 +72,19 @@ class PerfStatRunner:
 
     def __init__(self, options: PerfStatOptions):
         self.options = options
+        # On ARM with PIDs: "process" once a probe has shown that per-process
+        # counting returns values on this host, otherwise system-wide.
+        self.arm_scope = "system"
 
     def build_command(self) -> list[str]:
         """Build the perf stat --topdown command line.
 
-        On ARM (aarch64), perf stat --topdown -p <pid> produces empty
-        values — only system-wide (-a) works. Force system-wide on ARM
-        even when PIDs are specified. The benchmark coordinator runs on
-        a dedicated machine so system-wide is equivalent to per-process.
+        On ARM (aarch64) which scope returns values depends on the host:
+        on some, ``-p <pid>`` prints empty rows and only system-wide (``-a``)
+        works; on others (seen on Neoverse-V2 with perf 6.17) it is the
+        reverse. ``run`` probes per-process counting first and sets
+        ``arm_scope``; system-wide stays the default, which equals
+        per-process only on a host that runs nothing else.
         """
         import platform
 
@@ -92,8 +97,7 @@ class PerfStatRunner:
         ]
 
         is_arm = platform.machine() in ("aarch64", "arm64")
-        if is_arm:
-            # ARM: always system-wide — per-PID topdown is broken
+        if is_arm and not (self.options.pids and self.arm_scope == "process"):
             cmd.append("-a")
         elif self.options.pids:
             pid_str = ",".join(str(p) for p in self.options.pids)
@@ -104,6 +108,33 @@ class PerfStatRunner:
         cmd.extend(self.options.extra_args)
         return cmd
 
+    def probe_arm_process_scope(self, seconds: float = 1.6) -> bool:
+        """Whether ``perf stat --topdown -p <pids>`` returns values on this ARM host.
+
+        Sets ``arm_scope`` to "process" when it does. A short run with a
+        500 ms interval is enough: a scope that does not work prints rows
+        with a timestamp and no values.
+        """
+        import time
+
+        pid_str = ",".join(str(p) for p in self.options.pids or [])
+        cmd = ["perf", "stat", "--topdown", "-I500", "-x,", "-p", pid_str]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(seconds)
+            proc.send_signal(signal.SIGINT)
+            try:
+                stdout, stderr = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                stdout, stderr = proc.communicate(timeout=5)
+        except OSError:
+            return False
+        works = bool(parse_perf_stat_output(stderr) or parse_perf_stat_output(stdout))
+        self.arm_scope = "process" if works else "system"
+        logger.info("ARM per-process topdown %s; scope: %s", "works" if works else "returns no values", self.arm_scope)
+        return works
+
     def run(self, duration_seconds: int) -> tuple[str, str]:
         """Run perf stat for a duration, return (stdout, stderr).
 
@@ -112,6 +143,10 @@ class PerfStatRunner:
         results. When system-wide (``-a``) or no target, uses
         ``-- sleep <duration>`` so perf stat exits naturally.
         """
+        import platform
+
+        if self.options.pids and platform.machine() in ("aarch64", "arm64"):
+            self.probe_arm_process_scope()
         cmd = self.build_command()
         use_sleep_workload = not self.options.pids
         if use_sleep_workload:

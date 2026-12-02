@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from topdown.collector.perf_stat import (
     PerfStatOptions,
@@ -236,3 +236,64 @@ class TestPerfStatRunner:
         cmd = PerfStatRunner(PerfStatOptions(pids=[1234])).build_command()
         assert "-a" in cmd
         assert "-p" not in cmd
+
+    @patch("platform.machine", return_value="aarch64")
+    def test_arm_pids_use_process_scope_once_probed(self, _mock):
+        runner = PerfStatRunner(PerfStatOptions(pids=[1234, 5678]))
+        runner.arm_scope = "process"
+        cmd = runner.build_command()
+        assert cmd[cmd.index("-p") + 1] == "1234,5678"
+        assert "-a" not in cmd
+
+    @patch("platform.machine", return_value="aarch64")
+    def test_arm_without_pids_stays_system_wide(self, _mock):
+        runner = PerfStatRunner(PerfStatOptions())
+        runner.arm_scope = "process"
+        assert "-a" in runner.build_command()
+
+    # Real output of `perf stat --topdown -I500 -x,` on a Neoverse-V2 host (perf 6.17):
+    # per-process returns values, system-wide returns timestamps only.
+    ARM_VALUES = (
+        "time,percent of slots  bad_speculation,percent of slots  retiring,"
+        "percent of slots  frontend_bound,percent of slots  backend_bound,\n"
+        "1.001006512,0.0,82.9,3.8,13.3,\n"
+    )
+    ARM_EMPTY = (
+        "time,percent of slots  bad_speculation,percent of slots  retiring,"
+        "percent of slots  frontend_bound,percent of slots  backend_bound,\n"
+        "1.000981689,\n"
+    )
+
+    def _probe(self, stderr):
+        runner = PerfStatRunner(PerfStatOptions(pids=[1234]))
+        proc = MagicMock()
+        proc.communicate.return_value = ("", stderr)
+        with patch("subprocess.Popen", return_value=proc) as popen, patch("time.sleep"):
+            works = runner.probe_arm_process_scope()
+        assert popen.call_args[0][0][-2:] == ["-p", "1234"]
+        return runner, works
+
+    def test_probe_selects_process_scope_when_it_returns_values(self):
+        runner, works = self._probe(self.ARM_VALUES)
+        assert works and runner.arm_scope == "process"
+
+    def test_probe_keeps_system_scope_when_rows_are_empty(self):
+        runner, works = self._probe(self.ARM_EMPTY)
+        assert not works and runner.arm_scope == "system"
+
+    def test_probe_keeps_system_scope_when_perf_is_missing(self):
+        runner = PerfStatRunner(PerfStatOptions(pids=[1234]))
+        with patch("subprocess.Popen", side_effect=FileNotFoundError):
+            assert not runner.probe_arm_process_scope()
+        assert runner.arm_scope == "system"
+
+    @patch("platform.machine", return_value="aarch64")
+    def test_arm_run_probes_then_counts_per_process(self, _mock):
+        runner = PerfStatRunner(PerfStatOptions(pids=[1234]))
+        proc = MagicMock()
+        proc.communicate.return_value = ("", self.ARM_VALUES)
+        with patch("subprocess.Popen", return_value=proc) as popen, patch("time.sleep"):
+            samples = runner.run_and_parse(1)
+        assert len(popen.call_args_list) == 2
+        assert "-a" not in popen.call_args_list[1][0][0]
+        assert {s.metric_name for s in samples} >= {"Retiring", "Backend_Bound"}
