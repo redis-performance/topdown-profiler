@@ -657,6 +657,71 @@ def agent(
     agent_instance.run()
 
 
+@app.command(name="export")
+def export_run_command(
+    run_id: Annotated[str, typer.Option("--run-id", "-r", help="Run ID to export")],
+    db_path: Annotated[Optional[str], typer.Option("--db", help="Database path")] = None,
+    output: Annotated[Optional[str], typer.Option("--output", "-o", help="Write JSON here instead of stdout")] = None,
+):
+    """Export a Linux TMA run and its samples as a JSON document for 'topdown import'."""
+    import json
+    from pathlib import Path
+
+    from topdown.transfer import export_run
+
+    backend = get_backend(get_config(db_path))
+    try:
+        document = export_run(backend, run_id)
+    except ValueError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1)
+    finally:
+        backend.close()
+    text = json.dumps(document, separators=(",", ":"), allow_nan=False)
+    if output:
+        Path(output).write_text(text + "\n", encoding="utf-8")
+        typer.echo(f"Exported {len(document['samples'])} samples of run {run_id} to {output}", err=True)
+    else:
+        emit(text)
+
+
+@app.command(name="import")
+def import_run_command(
+    path: Annotated[str, typer.Argument(help="JSON document from 'topdown export' ('-' reads stdin)")],
+    db_path: Annotated[Optional[str], typer.Option("--db", help="Database path")] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Output as JSON")] = False,
+):
+    """Import a run exported with 'topdown export' under a new run ID (idempotent)."""
+    import json
+    import sys
+    from pathlib import Path
+
+    from topdown.transfer import import_run
+
+    try:
+        text = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
+        document = json.loads(text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        typer.echo(f"Error: cannot read a JSON document: {e}", err=True)
+        raise typer.Exit(1)
+
+    backend = get_backend(get_config(db_path))
+    try:
+        result = import_run(backend, document)
+    except ValueError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1)
+    finally:
+        backend.close()
+    if json_output:
+        emit(json.dumps(result, indent=2))
+    elif result["duplicate"]:
+        console.print(f"Already imported as run {result['run_id']} ({result['samples']} samples); nothing stored.")
+    else:
+        console.print(f"[green]Imported.[/green] Run ID: {result['run_id']}")
+        console.print(f"  Samples: {result['samples']} | Source run: {result['source_run_id']}", markup=False)
+
+
 @app.command(name="install-service")
 def install_service(
     process: Annotated[str, typer.Option("--process", "-p", help="Process name")],
@@ -808,9 +873,15 @@ def mcp_serve(
 ):
     """Start MCP server for AI-assisted querying."""
     from topdown.auth import AuthConfig
-    from topdown.mcp_server import run_server
+    from topdown.mcp_server import check_server_settings, run_server
 
+    try:
+        profile = check_server_settings()
+    except ValueError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(2)
     if transport == "http":
+        console.print(f"Tool profile: {profile}", markup=False)
         auth_config = AuthConfig.from_env()
         if not auth_config.is_enabled:
             console.print("[yellow]Warning:[/yellow] HTTP transport with no auth. Run 'topdown setup' for production use.")

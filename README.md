@@ -591,6 +591,8 @@ Then ask Claude:
 | `compare_by_labels` | Compare runs by label sets |
 | `explain_metric` | Explain a TMA metric with tuning hints |
 | `list_profiling_runs` | List recent runs |
+| `export_topdown_run` | Export a Linux TMA run and its samples as a JSON document |
+| `import_topdown_run` | Store a run exported elsewhere under a new run ID (idempotent) |
 | `apple_doctor` | Inspect Apple profiling support on the server host |
 | `collect_apple_profile` | Capture and store native Apple counters, stacks, traces, or SoC observations |
 | `import_apple_result` | Store an existing Apple JSON artifact from the server host |
@@ -602,6 +604,108 @@ Then ask Claude:
 
 Apple collection runs on the MCP server's macOS host. Stored Apple data can be
 queried from a server on any supported OS using the same database configuration.
+
+### Sharing runs: export and import
+
+A Linux TMA run can be copied to another database, for example from the machine
+that collected it to a shared server:
+
+```bash
+topdown export --run-id 7f3a2b1c-... -o run.json      # JSON on stdout without -o
+topdown import run.json                               # '-' reads stdin
+TOPDOWN_BACKEND=postgresql TOPDOWN_DSN=... topdown import run.json
+```
+
+Both commands honour `--db`, `TOPDOWN_BACKEND` and `TOPDOWN_DSN`. The document
+is self-describing:
+
+```json
+{"format": "topdown-run", "version": 1,
+ "producer": {"name": "topdown-profiler", "version": "0.3.2"},
+ "run": {"run_id": "6914975b-...", "process_name": "redis-server", "level": 4,
+         "system_wide": false, "started_at": "2026-12-02T01:21:12.576174+00:00",
+         "ended_at": null, "duration_seconds": 30.1,
+         "labels": {"test_name": "set-get-100", "collector": "toplev"}},
+ "samples": [{"timestamp": 1.0, "cpu": null, "metric_name": "Backend_Bound",
+              "value": 40.0, "unit": "% Slots", "status": ""}]}
+```
+
+Import treats the document as untrusted. It checks every field (finite
+numbers, bounded strings, metric names of letters, digits and `_ . : -`, at
+most 128 labels and 200,000 samples) and rejects unknown fields. The importing
+side always assigns a new run ID and adds the labels `imported=true`,
+`source_run_id` (the original ID) and `import_sha256` (SHA-256 of the canonical
+run and samples). Importing the same document again returns the existing run
+with `duplicate: true`. If storing the samples fails, the new run is deleted;
+a stored run with the same hash but a different sample count (left by an
+interrupted import) is replaced rather than reported as a duplicate. The run keeps its original `started_at`, so widen
+`--last` / `last_hours` to list older runs. Apple and Stax runs cannot be
+exported; they keep their native documents.
+
+### Hosted profile: a shared server behind a reverse proxy
+
+`TOPDOWN_MCP_PROFILE=hosted` registers only the tools that are safe for remote,
+untrusted callers: `import_topdown_run`, `list_profiling_runs`,
+`query_bottlenecks`, `query_by_bottleneck`, `get_funnel`, `compare_funnel`,
+`compare_runs`, `compare_by_labels` and `explain_metric`. Tools that start a
+process, profile the server host or read a server-side path (`collect_topdown`,
+every Apple and Stax tool, `export_topdown_run`) are not registered at all. The
+default profile, `full`, registers every tool; any other value stops the server
+at start-up.
+
+In the hosted profile an unexpected failure (for example, the database being
+unreachable) returns only `Internal error; the operator can find details in
+the server log under reference <id>`. The traceback is logged under that
+reference with passwords removed from `postgresql://user:password@` URLs and
+`password=` settings; the same redaction applies to every log line of a hosted
+server. Expected errors (run not found, invalid document, refused import) keep
+their messages. The `topdown://metrics` resource, which reads the server's
+`/proc/cpuinfo`, is not registered.
+
+```bash
+TOPDOWN_MCP_PROFILE=hosted \
+TOPDOWN_MCP_ALLOWED_HOSTS=topdown.example.org \
+TOPDOWN_MCP_TENANT_HEADER=X-Topdown-Tenant \
+topdown mcp-serve --transport http --host 127.0.0.1 --port 8000
+```
+
+The endpoint is `/mcp`. Notes for the reverse proxy (nginx shown):
+
+- **Host header.** Bound to `127.0.0.1`/`localhost`, the MCP SDK rejects any
+  `Host` other than `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>`
+  (HTTP 421; the port must be present) and any browser `Origin` other than
+  `http://` loopback ones (HTTP 403). nginx's default
+  (`proxy_pass http://127.0.0.1:8000;` sends `Host: 127.0.0.1:8000`) passes as
+  is. To forward the public name (`proxy_set_header Host $host;`), or when
+  `proxy_pass` names an `upstream` block, list the names in
+  `TOPDOWN_MCP_ALLOWED_HOSTS` (comma-separated, `name:*` allows any port).
+  Browser-based clients also need `TOPDOWN_MCP_ALLOWED_ORIGINS`, e.g.
+  `https://topdown.example.org`. Setting either keeps the loopback defaults.
+- **Streaming.** Responses are Server-Sent Events. The server sends
+  `X-Accel-Buffering: no`, which nginx honours; `proxy_buffering off;` makes it
+  explicit. Use `proxy_http_version 1.1;`, `proxy_set_header Connection "";`
+  and a `proxy_read_timeout` longer than the slowest tool call.
+- **Sessions.** The server is stateful: it keeps sessions (the
+  `Mcp-Session-Id` header) in memory, so run one server process per database,
+  or pin each client to one process.
+- **Request size.** Current MCP SDK releases (1.30 was tested) reject request
+  bodies above 4 MiB (HTTP 413), about 35,000 samples per
+  `import_topdown_run`; 1.24 has no limit. nginx's own
+  default `client_max_body_size` is 1 MiB; raise it to `4m`. Larger runs can be
+  imported on the server with `topdown import`.
+- **Tenants.** With `TOPDOWN_MCP_TENANT_HEADER` set, `import_topdown_run`
+  stamps the run with `tenant=<header value>` (overriding any `tenant` label in
+  the document) and refuses the import if the header is missing, repeated or
+  does not match `^[a-z][a-z0-9-]{0,31}$`. Duplicate detection is per tenant.
+  The proxy must set the header itself on every request
+  (`proxy_set_header X-Topdown-Tenant $tenant;`), which replaces any copy the
+  client sent; an empty `$tenant` sends no header, so the import is refused.
+  Header names are case-insensitive; use `-`, not `_` (nginx drops client
+  headers with underscores by default). Reads are not restricted:
+  every caller can list and query every tenant's runs (filter with
+  `labels={"tenant": "..."}`).
+- **Auth.** The server itself does no authentication in this setup; bind it to
+  `127.0.0.1` so only the proxy can reach it.
 
 ## Storage Backends
 
@@ -632,6 +736,10 @@ topdown collect --process redis-server --level 2 --duration 30s
 | `TOPDOWN_TOPLEV_CPU_TYPE` | Select one Intel hybrid PMU group (`core` or `atom`) | auto |
 | `TOPDOWN_PMU_TOOLS_DIR` | pmu-tools directory (Intel only) | — |
 | `TOPDOWN_COLLECTOR` | Collector backend: `toplev` (Intel), `perf_stat` (ARM), or auto-detect | auto |
+| `TOPDOWN_MCP_PROFILE` | MCP tool profile: `full` or `hosted` (remote-safe tools only) | `full` |
+| `TOPDOWN_MCP_ALLOWED_HOSTS` | Extra `Host` values accepted over HTTP, comma-separated | — |
+| `TOPDOWN_MCP_ALLOWED_ORIGINS` | Extra `Origin` values accepted over HTTP, comma-separated | — |
+| `TOPDOWN_MCP_TENANT_HEADER` | Request header naming the caller's tenant, set by the reverse proxy | — |
 
 Hybrid toplev captures retain their observed group in the `pmu_group` run label.
 Mixed core/atom output is rejected before storage; select one group explicitly
@@ -655,6 +763,8 @@ topdown list            List recent profiling runs
 topdown query           Query stored data (--bottlenecks, --tree, --funnel, --bottleneck)
 topdown compare         Compare two runs (by ID or labels)
 topdown explain         Explain a TMA metric
+topdown export          Export a run as JSON (--run-id, -o)
+topdown import          Import a run exported elsewhere
 topdown agent           Continuous collection daemon
 topdown install-service Install systemd service
 topdown mcp-serve       Start MCP server

@@ -111,6 +111,15 @@ class PostgreSQLBackend(SqlNodeQueries, StorageBackend):
         conn.commit()
         return len(samples)
 
+    def delete_run(self, run_id: str) -> None:
+        if not _is_valid_uuid(run_id):
+            return
+        conn = self._get_conn()
+        # A failed COPY leaves the connection in an aborted transaction.
+        conn.rollback()
+        conn.execute("DELETE FROM runs WHERE run_id = %s", (run_id,))
+        conn.commit()
+
     def get_run(self, run_id: str) -> Run | None:
         if not _is_valid_uuid(run_id):
             return None

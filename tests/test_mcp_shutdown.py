@@ -151,7 +151,7 @@ def test_http_server_keeps_its_own_signal_handling(monkeypatch):
     previous = signal.getsignal(signal.SIGTERM)
     server = SimpleNamespace(run=lambda **kwargs: called.append(kwargs))
     monkeypatch.setattr(mcp_server, "_create_mcp", lambda **kwargs: server)
-    monkeypatch.setattr(mcp_server, "_register_tools_and_resources", lambda server: None)
+    monkeypatch.setattr(mcp_server, "_register_tools_and_resources", lambda server, profile="full": None)
     mcp_server.run_server(transport="http")
     assert called == [{"transport": "streamable-http"}]
     assert signal.getsignal(signal.SIGTERM) == previous

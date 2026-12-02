@@ -45,6 +45,10 @@ class StorageBackend(ABC):
         """Bulk insert samples. Returns count inserted."""
         ...
 
+    def delete_run(self, run_id: str) -> None:
+        """Discard any uncommitted work, then delete a run and (by cascade) its samples."""
+        raise NotImplementedError("This storage backend cannot delete runs")
+
     @abstractmethod
     def insert_apple_result(self, run: Run, document: dict) -> str:
         """Atomically store a run and its native Apple document, retaining integer precision."""
