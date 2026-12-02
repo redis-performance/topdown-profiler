@@ -10,13 +10,18 @@ Auth modes (via TOPDOWN_AUTH_MODE env var):
 """
 
 
-from typing import Literal
+import logging
+import os
+import re
+from typing import Any, Literal
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from pydantic import StrictFloat, StrictInt
 
 from topdown.config import get_config
 from topdown.storage import get_backend
+
+logger = logging.getLogger(__name__)
 
 _MCP_INSTRUCTIONS = (
     "You are connected to the topdown-profiler MCP server. "
@@ -24,7 +29,8 @@ _MCP_INSTRUCTIONS = (
     "Analysis (TMA) data using pmu-tools/toplev on Intel or perf stat "
     "--topdown on ARM Neoverse. Use the available tools to profile "
     "processes, query bottlenecks, compare runs, and explain CPU "
-    "performance metrics. Apple silicon uses native results: use apple_doctor, "
+    "performance metrics. Move Linux TMA runs between databases with export_topdown_run "
+    "and import_topdown_run. Apple silicon uses native results: use apple_doctor, "
     "collect_apple_profile or import_apple_result, query_apple_result, and get_apple_hotspots. "
     "Apple runs share the run list and labels, while retaining native units, scope and integer precision. "
     "Apple bottleneck shares and sample-frequency hotspots are separate from Linux slot TMA."
@@ -37,17 +43,110 @@ _MCP_INSTRUCTIONS = (
     "retain native sampling coverage and compare matched replay settings."
 )
 
+_HOSTED_INSTRUCTIONS = (
+    "You are connected to a shared topdown-profiler MCP server. It stores Linux Top-Down "
+    "Microarchitecture Analysis (TMA) runs that people collected on their own machines and pushed here; "
+    "it does not profile anything itself. To add a run, export it locally with `topdown export --run-id ID` "
+    "(or the local server's export_topdown_run) and pass the JSON document to import_topdown_run. "
+    "Use list_profiling_runs (widen last_hours for older runs), query_bottlenecks, query_by_bottleneck, "
+    "get_funnel, compare_funnel, compare_runs and compare_by_labels to analyse stored runs, and "
+    "explain_metric for what a TMA node means. Imported runs carry the labels imported=true, "
+    "source_run_id and import_sha256."
+)
 
-def _create_mcp(host: str = "localhost", port: int = 8000) -> FastMCP:
+PROFILE_ENV = "TOPDOWN_MCP_PROFILE"
+PROFILES = ("full", "hosted")
+# Tools a remote, untrusted caller may use: none starts a process, profiles the host or takes a server path.
+HOSTED_TOOLS = frozenset({
+    "import_topdown_run",
+    "list_profiling_runs",
+    "query_bottlenecks",
+    "query_by_bottleneck",
+    "get_funnel",
+    "compare_funnel",
+    "compare_runs",
+    "compare_by_labels",
+    "explain_metric",
+})
+ALLOWED_HOSTS_ENV = "TOPDOWN_MCP_ALLOWED_HOSTS"
+ALLOWED_ORIGINS_ENV = "TOPDOWN_MCP_ALLOWED_ORIGINS"
+TENANT_HEADER_ENV = "TOPDOWN_MCP_TENANT_HEADER"
+TENANT_LABEL = "tenant"
+TENANT_PATTERN = re.compile(r"[a-z][a-z0-9-]{0,31}")
+_HEADER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}")
+_HOST_ENTRY = re.compile(r"[A-Za-z0-9.\-\[\]:*]{1,255}")
+_ORIGIN_ENTRY = re.compile(r"https?://[A-Za-z0-9.\-\[\]:*]{1,255}")
+# The SDK's own defaults for a loopback bind; kept so local clients still work when the list is extended.
+_LOOPBACK_HOSTS = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+_LOOPBACK_ORIGINS = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+
+
+def mcp_profile() -> str:
+    """The tool profile named by TOPDOWN_MCP_PROFILE; an unknown value is a start-up error."""
+    value = os.environ.get(PROFILE_ENV, "").strip().lower() or "full"
+    if value not in PROFILES:
+        raise ValueError(f"{PROFILE_ENV} must be one of {', '.join(PROFILES)} (got '{value[:40]}')")
+    return value
+
+
+def _env_list(name: str, pattern: re.Pattern) -> list[str]:
+    entries = [e.strip() for e in os.environ.get(name, "").split(",") if e.strip()]
+    for entry in entries:
+        if not pattern.fullmatch(entry):
+            raise ValueError(f"{name}: invalid entry '{entry[:80]}'")
+    return entries
+
+
+def transport_security_settings(host: str):
+    """Host/Origin checks for streamable HTTP, extended by TOPDOWN_MCP_ALLOWED_HOSTS/ORIGINS.
+
+    Returns None (the SDK default) when neither variable is set: the SDK then
+    enables DNS-rebinding protection for loopback binds only.
+    """
+    hosts = _env_list(ALLOWED_HOSTS_ENV, _HOST_ENTRY)
+    origins = _env_list(ALLOWED_ORIGINS_ENV, _ORIGIN_ENTRY)
+    if not hosts and not origins:
+        return None
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=_LOOPBACK_HOSTS + hosts,
+        allowed_origins=_LOOPBACK_ORIGINS + origins,
+    )
+
+
+def tenant_header() -> str | None:
+    """Request header that carries the caller's tenant, set by the reverse proxy (TOPDOWN_MCP_TENANT_HEADER)."""
+    name = os.environ.get(TENANT_HEADER_ENV, "").strip()
+    if not name:
+        return None
+    if not _HEADER_NAME.fullmatch(name):
+        raise ValueError(f"{TENANT_HEADER_ENV} must be an HTTP header name of letters, digits and '-'")
+    return name
+
+
+def check_server_settings() -> str:
+    """Validate every server environment variable at start-up; returns the profile."""
+    profile = mcp_profile()
+    transport_security_settings("127.0.0.1")
+    tenant_header()
+    return profile
+
+
+def _create_mcp(host: str = "localhost", port: int = 8000, profile: str = "full") -> FastMCP:
     """Create FastMCP instance, with auth if configured."""
     from topdown.auth import AuthConfig, get_mcp_auth_kwargs
 
     auth_config = AuthConfig.from_env()
     auth_kwargs = get_mcp_auth_kwargs(auth_config, host=host, port=port)
+    security = transport_security_settings(host)
+    if security is not None:
+        auth_kwargs["transport_security"] = security
 
     return FastMCP(
         "topdown-profiler",
-        instructions=_MCP_INSTRUCTIONS,
+        instructions=_HOSTED_INSTRUCTIONS if profile == "hosted" else _MCP_INSTRUCTIONS,
         host=host,
         port=port,
         **auth_kwargs,
@@ -867,6 +966,98 @@ def list_profiling_runs(
         backend.close()
 
 
+@mcp.tool()
+def export_topdown_run(run_id: str) -> dict:
+    """Export a stored Linux TMA run, with all its samples, as a self-describing JSON document.
+
+    The result has the shape {"format": "topdown-run", "version": 1, "producer": {...},
+    "run": {...metadata and labels...}, "samples": [...]}. Pass it unchanged to
+    import_topdown_run on another topdown MCP server (or save it and run
+    `topdown import FILE`) to copy the run there. Apple and Stax runs cannot be exported.
+    Returns {"error": ...} if the run does not exist.
+
+    Args:
+        run_id: ID of the run to export (see list_profiling_runs)
+    """
+    from topdown.transfer import export_run
+
+    backend = _get_backend()
+    try:
+        return export_run(backend, run_id)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    finally:
+        backend.close()
+
+
+def _tenant_labels(ctx: Context | None) -> dict[str, str]:
+    """The tenant label taken from the proxy-set request header; refuses the request without it."""
+    header = tenant_header()
+    if header is None:
+        return {}
+    request = None
+    if ctx is not None:
+        try:
+            request = ctx.request_context.request
+        except ValueError:
+            request = None
+    values = request.headers.getlist(header) if request is not None and hasattr(request, "headers") else []
+    if len(values) != 1 or not TENANT_PATTERN.fullmatch(values[0]):
+        raise ValueError(
+            "Import refused: this server requires a tenant set by its reverse proxy, and the request "
+            "carried no valid tenant header. Connect through the server's public URL."
+        )
+    return {TENANT_LABEL: values[0]}
+
+
+def _import_document(document, extra_labels: dict[str, str]) -> dict:
+    from topdown.transfer import import_run
+
+    try:
+        backend = _get_backend()
+    except Exception:
+        logger.exception("import_topdown_run: storage unavailable")
+        return {"error": "Import failed: the server's storage is unavailable."}
+    try:
+        return import_run(backend, document, extra_labels)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except Exception:
+        logger.exception("import_topdown_run: storage error")
+        return {"error": "Import failed because of a storage error on the server."}
+    finally:
+        backend.close()
+
+
+@mcp.tool()
+async def import_topdown_run(run: dict[str, Any], ctx: Context = None) -> dict:
+    """Store a Linux TMA run that was collected on another machine.
+
+    Pass the whole document produced by `topdown export --run-id ID` or by
+    export_topdown_run: {"format": "topdown-run", "version": 1, "run": {...}, "samples": [...]}.
+    The server validates it, assigns a new run_id (the original is kept as the
+    label source_run_id) and adds the labels imported=true and import_sha256.
+    Importing the same document again does not create a second run: the result
+    then has duplicate=true and the run_id of the existing run.
+
+    Returns {"run_id", "samples", "duplicate", "source_run_id", "process_name",
+    "started_at", "labels"} or {"error": "..."} explaining what is wrong with the
+    document. The run keeps its original started_at, so pass a large enough
+    last_hours to list_profiling_runs/query_bottlenecks to see older runs, or use
+    the returned run_id with get_funnel/compare_runs.
+
+    Args:
+        run: The topdown-run JSON document (an object, not a string or file path)
+    """
+    import anyio
+
+    try:
+        extra = _tenant_labels(ctx)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    return await anyio.to_thread.run_sync(_import_document, run, extra)
+
+
 # ──────────────────────────── Resources ────────────────────────────
 
 
@@ -924,61 +1115,76 @@ def methodology() -> str:
 # ──────────────────────────── Server entry ────────────────────────────
 
 
-def _register_tools_and_resources(target: FastMCP):
-    """Re-register all tools and resources on a new FastMCP instance."""
+def _register_tools_and_resources(target: FastMCP, profile: str = "full"):
+    """Register the profile's tools, and the resources, on a new FastMCP instance.
+
+    Tools outside the profile are never registered, so a client cannot call them.
+    """
     from topdown.collector.apple_runtime import worker
 
-    # Tools
-    target.tool()(collect_topdown)
-    target.tool()(worker(stax_doctor))
-    target.tool()(worker(import_stax_result))
-    target.tool()(worker(collect_stax_profile, capture=True))
-    target.tool()(worker(query_stax_result))
-    target.tool()(worker(get_stax_hotspots))
-    target.tool()(worker(get_stax_thread_waits))
-    target.tool()(worker(get_stax_target_spans))
-    target.tool()(worker(apple_doctor))
-    target.tool()(worker(import_apple_result))
-    target.tool()(worker(collect_apple_profile, capture=True))
-    target.tool()(worker(query_apple_result))
-    target.tool()(worker(get_apple_hotspots))
-    target.tool()(worker(collect_apple_gpu_profile, capture=True))
-    target.tool()(worker(profile_apple_gpu_trace, capture=True))
-    target.tool()(worker(get_apple_gpu_report))
-    target.tool()(query_bottlenecks)
-    target.tool()(query_by_bottleneck)
-    target.tool()(get_funnel)
-    target.tool()(compare_funnel)
-    target.tool()(compare_runs)
-    target.tool()(compare_by_labels)
-    target.tool()(explain_metric)
-    target.tool()(list_profiling_runs)
+    # (tool, None) registers it directly; (tool, capture) runs it on the Apple/Stax worker pool.
+    tools = [
+        (collect_topdown, None),
+        (stax_doctor, False),
+        (import_stax_result, False),
+        (collect_stax_profile, True),
+        (query_stax_result, False),
+        (get_stax_hotspots, False),
+        (get_stax_thread_waits, False),
+        (get_stax_target_spans, False),
+        (apple_doctor, False),
+        (import_apple_result, False),
+        (collect_apple_profile, True),
+        (query_apple_result, False),
+        (get_apple_hotspots, False),
+        (collect_apple_gpu_profile, True),
+        (profile_apple_gpu_trace, True),
+        (get_apple_gpu_report, False),
+        (query_bottlenecks, None),
+        (query_by_bottleneck, None),
+        (get_funnel, None),
+        (compare_funnel, None),
+        (compare_runs, None),
+        (compare_by_labels, None),
+        (explain_metric, None),
+        (list_profiling_runs, None),
+        (export_topdown_run, None),
+        (import_topdown_run, None),
+    ]
+    for function, capture in tools:
+        if profile == "hosted" and function.__name__ not in HOSTED_TOOLS:
+            continue
+        target.tool()(function if capture is None else worker(function, capture=capture))
     # Resources
     target.resource("topdown://runs/{run_id}/tree")(run_tree)
     target.resource("topdown://metrics")(all_metrics)
     target.resource("topdown://methodology")(methodology)
 
 
+def build_server(profile: str = "full", host: str = "localhost", port: int = 8000) -> FastMCP:
+    """A FastMCP instance with auth/transport settings from the environment and the profile's tools."""
+    server = _create_mcp(host=host, port=port, profile=profile)
+    _register_tools_and_resources(server, profile)
+    return server
+
+
 def run_server(transport: str = "stdio", host: str = "localhost", port: int = 8000):
-    """Start the MCP server."""
+    """Start the MCP server. Raises ValueError for invalid server settings before serving."""
     from topdown.auth import AuthConfig
     from topdown.mcp_runtime import run_stdio, serve_stdio
 
+    profile = check_server_settings()
     auth_config = AuthConfig.from_env()
 
-    if transport == "stdio":
-        if auth_config.is_enabled:
-            import logging
-            logging.getLogger(__name__).warning(
-                "Auth mode '%s' is enabled but stdio transport doesn't use HTTP auth. "
-                "Auth is only enforced on HTTP transport.",
-                auth_config.mode,
-            )
-        run_stdio(lambda: serve_stdio(mcp))
-    elif transport == "http":
+    if transport == "http":
         # Create a new MCP instance with auth for HTTP transport
-        server = _create_mcp(host=host, port=port)
-        _register_tools_and_resources(server)
-        server.run(transport="streamable-http")
-    else:
-        run_stdio(lambda: serve_stdio(mcp))
+        build_server(profile, host=host, port=port).run(transport="streamable-http")
+        return
+    if auth_config.is_enabled:
+        logging.getLogger(__name__).warning(
+            "Auth mode '%s' is enabled but stdio transport doesn't use HTTP auth. "
+            "Auth is only enforced on HTTP transport.",
+            auth_config.mode,
+        )
+    server = mcp if profile == "full" else build_server(profile)
+    run_stdio(lambda: serve_stdio(server))
