@@ -83,7 +83,8 @@ def test_toplev_extra_args_come_from_env(monkeypatch):
     assert cmd[-3:] == ["--nodes", "+Frontend_Bound*/3", "--no-multiplex"]
 
 
-@pytest.mark.parametrize("extra", ["-C 8", "-C8", "--cpu=8", "-a", "--core S0-C0", "--pid 7"])
+@pytest.mark.parametrize("extra", ["-C 8", "-C8", "--cpu=8", "-a", "--core S0-C0", "--pid 7", "-p123",
+                                   "--cputype=core", "--cputype atom"])
 def test_toplev_extra_args_cannot_change_the_scope(extra):
     with pytest.raises(RuntimeError, match="must not set the measured scope"):
         ToplevRunner("toplev.py", ToplevOptions(cpus=[2], extra_args=extra.split()))
@@ -97,6 +98,9 @@ def test_toplev_rejects_cpus_outside_the_selected_hybrid_pmu(sysfs, tmp_path, mo
     ToplevRunner("toplev.py", ToplevOptions(cpus=[1], cpu_type="core"))
     with pytest.raises(RuntimeError, match="2-3 are not core CPUs"):
         ToplevRunner("toplev.py", ToplevOptions(cpus=[1, 2, 3], cpu_type="core"))
+    whole = ToplevRunner("toplev.py", ToplevOptions(system_wide=True, cpu_type="core"))
+    assert whole.build_command()[-1] == "-a"
+    assert whole.measured_scope() == {"measured_scope": "cpus", "measured_cpus": "0-1,4-5"}
 
 
 @pytest.mark.parametrize("machine", ["x86_64", "aarch64"])

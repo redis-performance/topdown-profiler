@@ -22,17 +22,19 @@ class ToplevOptions:
     cpus: list[int] | None = None
 
 
-# toplev options that change which CPUs or threads are counted; the wrapper owns these so the
+# toplev options that change which CPUs, PMU or threads are counted; the wrapper owns these so the
 # recorded scope cannot disagree with what toplev measured.
-_SCOPE_ARGS = ("-a", "--all", "-C", "--cpu", "--core", "-p", "--pid")
+_SCOPE_ARGS = ("-a", "--all", "-C", "--cpu", "--core", "-p", "--pid", "--cputype")
 
 
 def _reject_scope_args(extra_args: list[str]) -> None:
     for arg in extra_args:
         name = arg.split("=", 1)[0]
-        if name in _SCOPE_ARGS or (arg.startswith("-C") and not arg.startswith("--")):
+        attached = arg[:2] in ("-a", "-C", "-p") and not arg.startswith("--")
+        if name in _SCOPE_ARGS or attached:
             raise RuntimeError(
-                f"TOPDOWN_TOPLEV_EXTRA_ARGS must not set the measured scope ({arg}); use --cpus or --system-wide"
+                f"TOPDOWN_TOPLEV_EXTRA_ARGS must not set the measured scope ({arg}); "
+                "use --cpus, --system-wide or TOPDOWN_TOPLEV_CPU_TYPE"
             )
 
 
@@ -66,6 +68,10 @@ class ToplevRunner:
         if cpus is not None:
             return scope_labels("cpus", cpus)
         if self.options.system_wide:
+            # On a hybrid host --cputype counts only that PMU's CPUs, not the whole machine.
+            covered = pmu_cpus(self.options.cpu_type) if self.options.cpu_type else None
+            if covered is not None:
+                return scope_labels("cpus", covered)
             return scope_labels("system")
         return scope_labels("process")
 
