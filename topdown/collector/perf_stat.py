@@ -224,11 +224,14 @@ def _extract_metric_name(header_col: str) -> str | None:
     if col.startswith("topdown-"):
         return _EVENT_NAME_MAP.get(col)
 
-    # Format 2: "percent of slots  <name>" (ARM / newer perf)
+    # Format 2: "percent of slots  <name>" (ARM / newer Intel perf).
+    # Newer Intel perf versions may prefix the metric with "tma_".
     # Extract the last whitespace-separated token
     parts = col.split()
     if parts:
         token = parts[-1].lower()
+        if token.startswith("tma_"):
+            token = token[4:]
         return _HEADER_NAME_MAP.get(token)
 
     return None

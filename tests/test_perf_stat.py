@@ -80,6 +80,26 @@ class TestHeaderFormatParser:
         assert len(samples) == 2  # only row 2 has values
         assert samples[0].timestamp == pytest.approx(2.000)
 
+    def test_tma_prefixed_metrics(self):
+        text = (
+            "time,%  tma_retiring,%  tma_backend_bound,%  tma_frontend_bound,"
+            "%  tma_bad_speculation,%  tma_heavy_operations,"
+            "%  tma_memory_bound,tma_info_core_ipmispredict,\n"
+            "1.000,31.6,50.0,16.9,1.4,5.0,25.0,0.12,\n"
+        )
+
+        samples = parse_perf_stat_output(text)
+
+        values = {sample.metric_name: sample.value for sample in samples}
+        assert values == {
+            "Retiring": pytest.approx(31.6),
+            "Backend_Bound": pytest.approx(50.0),
+            "Frontend_Bound": pytest.approx(16.9),
+            "Bad_Speculation": pytest.approx(1.4),
+            "Retiring.Heavy_Operations": pytest.approx(5.0),
+            "Backend_Bound.Memory_Bound": pytest.approx(25.0),
+        }
+
 
 # ── Format B: per-line event names (some Intel perf) ──────────────────
 
