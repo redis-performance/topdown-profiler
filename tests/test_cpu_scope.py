@@ -83,6 +83,22 @@ def test_toplev_extra_args_come_from_env(monkeypatch):
     assert cmd[-3:] == ["--nodes", "+Frontend_Bound*/3", "--no-multiplex"]
 
 
+@pytest.mark.parametrize("extra", ["-C 8", "-C8", "--cpu=8", "-a", "--core S0-C0", "--pid 7"])
+def test_toplev_extra_args_cannot_change_the_scope(extra):
+    with pytest.raises(RuntimeError, match="must not set the measured scope"):
+        ToplevRunner("toplev.py", ToplevOptions(cpus=[2], extra_args=extra.split()))
+
+
+def test_toplev_rejects_cpus_outside_the_selected_hybrid_pmu(sysfs, tmp_path, monkeypatch):
+    pmu = tmp_path / "pmu"
+    (pmu / "cpu_core").mkdir(parents=True)
+    (pmu / "cpu_core" / "cpus").write_text("0-1,4-5\n")
+    monkeypatch.setattr(cpus_mod, "SYSFS_PMU_ROOT", pmu)
+    ToplevRunner("toplev.py", ToplevOptions(cpus=[1], cpu_type="core"))
+    with pytest.raises(RuntimeError, match="2-3 are not core CPUs"):
+        ToplevRunner("toplev.py", ToplevOptions(cpus=[1, 2, 3], cpu_type="core"))
+
+
 @pytest.mark.parametrize("machine", ["x86_64", "aarch64"])
 def test_perf_stat_counts_requested_cpus_instead_of_pids(machine, monkeypatch):
     monkeypatch.setattr("platform.machine", lambda: machine)

@@ -5,7 +5,7 @@ import signal
 import subprocess
 from dataclasses import dataclass, field
 
-from topdown.collector.cpus import format_cpu_list, scope_labels, with_smt_siblings
+from topdown.collector.cpus import format_cpu_list, pmu_cpus, scope_labels, with_smt_siblings
 from topdown.collector.csv_parser import ToplevSample, parse_output, sample_scope_labels
 
 logger = logging.getLogger(__name__)
@@ -22,11 +22,34 @@ class ToplevOptions:
     cpus: list[int] | None = None
 
 
+# toplev options that change which CPUs or threads are counted; the wrapper owns these so the
+# recorded scope cannot disagree with what toplev measured.
+_SCOPE_ARGS = ("-a", "--all", "-C", "--cpu", "--core", "-p", "--pid")
+
+
+def _reject_scope_args(extra_args: list[str]) -> None:
+    for arg in extra_args:
+        name = arg.split("=", 1)[0]
+        if name in _SCOPE_ARGS or (arg.startswith("-C") and not arg.startswith("--")):
+            raise RuntimeError(
+                f"TOPDOWN_TOPLEV_EXTRA_ARGS must not set the measured scope ({arg}); use --cpus or --system-wide"
+            )
+
+
 class ToplevRunner:
     def __init__(self, toplev_path: str, options: ToplevOptions):
         self.toplev_path = toplev_path
         self.options = options
         self._measured_cpus: list[int] | None = None
+        _reject_scope_args(options.extra_args)
+        if options.cpus and options.cpu_type:
+            covered = pmu_cpus(options.cpu_type)
+            outside = sorted(set(options.cpus) - set(covered)) if covered is not None else []
+            if outside:
+                raise RuntimeError(
+                    f"CPU(s) {format_cpu_list(outside)} are not {options.cpu_type} CPUs, "
+                    f"so toplev --cputype {options.cpu_type} would not count them"
+                )
 
     def measured_cpus(self) -> list[int] | None:
         """CPUs passed to ``-C``: the requested CPUs plus their SMT siblings."""

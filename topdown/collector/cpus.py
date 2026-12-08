@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 SYSFS_CPU_ROOT = Path("/sys/devices/system/cpu")
+SYSFS_PMU_ROOT = Path("/sys/devices")
 
 _RANGE = re.compile(r"^(\d+)(?:-(\d+))?$")
 
@@ -58,8 +59,7 @@ def with_smt_siblings(cpus: list[int], sysfs_root: Path | None = None) -> list[i
     """Add each CPU's SMT siblings, read from the host topology.
 
     toplev attributes core-level TMA slots across both hyperthreads, so a
-    CPU list that splits a core is both incomplete and triggers toplev's
-    SMT warning.
+    CPU list that splits a core would be incomplete.
     """
     root = sysfs_root or SYSFS_CPU_ROOT
     result = set(cpus)
@@ -70,6 +70,15 @@ def with_smt_siblings(cpus: list[int], sysfs_root: Path | None = None) -> list[i
         except OSError as e:
             raise RuntimeError(f"Cannot read SMT siblings of CPU {cpu} from {path}: {e}") from e
     return sorted(result)
+
+
+def pmu_cpus(cpu_type: str, sysfs_root: Path | None = None) -> list[int] | None:
+    """CPUs covered by a hybrid PMU (``cpu_core`` or ``cpu_atom``); None on non-hybrid hosts."""
+    path = (sysfs_root or SYSFS_PMU_ROOT) / f"cpu_{cpu_type}" / "cpus"
+    try:
+        return parse_cpu_list(path.read_text())
+    except OSError:
+        return None
 
 
 def record_measured_scope(run, runner) -> None:
