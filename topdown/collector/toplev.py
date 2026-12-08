@@ -1,6 +1,7 @@
 """Subprocess wrapper for toplev.py."""
 
 import logging
+import re
 import signal
 import subprocess
 from dataclasses import dataclass, field
@@ -22,26 +23,30 @@ class ToplevOptions:
     cpus: list[int] | None = None
 
 
-# toplev options that change which CPUs, PMU or threads are counted; the wrapper owns these so the
-# recorded scope cannot disagree with what toplev measured. toplev uses argparse, which accepts
-# abbreviated long options (--cput) and bundled short options (-vC8), so match those forms too.
-_SCOPE_LONG = ("--all", "--cpu", "--core", "--pid", "--cputype")
-_SCOPE_SHORT = set("aCp")
-
-
-def _sets_scope(arg: str) -> bool:
-    if arg.startswith("--"):
-        name = arg.split("=", 1)[0]
-        return len(name) > 2 and any(opt.startswith(name) for opt in _SCOPE_LONG)
-    return arg.startswith("-") and len(arg) > 1 and bool(_SCOPE_SHORT & set(arg[1:]))
+# Only level and node-set tuning options may be passed through. toplev forwards unknown options to
+# perf (e.g. --tid) and accepts abbreviated or bundled forms, so anything outside this list could
+# change what is counted while the run records the wrapper's scope.
+_TUNING_WITH_VALUE = ("--nodes", "--level", "--metric-group", "--idle-threshold")
+_TUNING_FLAGS = ("--no-multiplex", "--pinned", "--verbose", "-v", "--no-desc")
+_LEVEL_SHORT = re.compile(r"^-l\d+$")
 
 
 def _reject_scope_args(extra_args: list[str]) -> None:
+    expect_value = False
     for arg in extra_args:
-        if _sets_scope(arg):
+        if expect_value:
+            expect_value = False
+            continue
+        name = arg.split("=", 1)[0]
+        if name in _TUNING_WITH_VALUE:
+            expect_value = "=" not in arg
+        elif arg in _TUNING_FLAGS or _LEVEL_SHORT.match(arg):
+            pass
+        else:
             raise RuntimeError(
-                f"TOPDOWN_TOPLEV_EXTRA_ARGS must not set the measured scope ({arg}); "
-                "use --cpus, --system-wide or TOPDOWN_TOPLEV_CPU_TYPE"
+                f"TOPDOWN_TOPLEV_EXTRA_ARGS accepts only level and node-set options "
+                f"({', '.join(_TUNING_WITH_VALUE + _TUNING_FLAGS)}, -l<N>); got {arg}. "
+                "Set the scope with --cpus, --system-wide or TOPDOWN_TOPLEV_CPU_TYPE"
             )
 
 

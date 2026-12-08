@@ -84,10 +84,17 @@ def test_toplev_extra_args_come_from_env(monkeypatch):
 
 
 @pytest.mark.parametrize("extra", ["-C 8", "-C8", "--cpu=8", "-a", "--core S0-C0", "--pid 7", "-p123",
-                                   "--cputype=core", "--cputype atom", "-vC8", "--cput=core", "--al"])
+                                   "--cputype=core", "--cputype atom", "-vC8", "--cput=core", "--al",
+                                   "--tid=123", "--import old.csv", "sleep"])
 def test_toplev_extra_args_cannot_change_the_scope(extra):
-    with pytest.raises(RuntimeError, match="must not set the measured scope"):
+    with pytest.raises(RuntimeError, match="accepts only level and node-set options"):
         ToplevRunner("toplev.py", ToplevOptions(cpus=[2], extra_args=extra.split()))
+
+
+def test_toplev_extra_args_allow_level_and_node_tuning(sysfs):
+    extra = ["--nodes", "-Frontend_Bound", "-l3", "--level=4", "--metric-group", "TopdownL1",
+             "--idle-threshold=5", "--no-multiplex", "--pinned", "-v"]
+    assert ToplevRunner("toplev.py", ToplevOptions(cpus=[2], extra_args=extra)).build_command()[-len(extra):] == extra
 
 
 def test_toplev_rejects_cpus_outside_the_selected_hybrid_pmu(sysfs, tmp_path, monkeypatch):
