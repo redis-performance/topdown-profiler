@@ -23,15 +23,22 @@ class ToplevOptions:
 
 
 # toplev options that change which CPUs, PMU or threads are counted; the wrapper owns these so the
-# recorded scope cannot disagree with what toplev measured.
-_SCOPE_ARGS = ("-a", "--all", "-C", "--cpu", "--core", "-p", "--pid", "--cputype")
+# recorded scope cannot disagree with what toplev measured. toplev uses argparse, which accepts
+# abbreviated long options (--cput) and bundled short options (-vC8), so match those forms too.
+_SCOPE_LONG = ("--all", "--cpu", "--core", "--pid", "--cputype")
+_SCOPE_SHORT = set("aCp")
+
+
+def _sets_scope(arg: str) -> bool:
+    if arg.startswith("--"):
+        name = arg.split("=", 1)[0]
+        return len(name) > 2 and any(opt.startswith(name) for opt in _SCOPE_LONG)
+    return arg.startswith("-") and len(arg) > 1 and bool(_SCOPE_SHORT & set(arg[1:]))
 
 
 def _reject_scope_args(extra_args: list[str]) -> None:
     for arg in extra_args:
-        name = arg.split("=", 1)[0]
-        attached = arg[:2] in ("-a", "-C", "-p") and not arg.startswith("--")
-        if name in _SCOPE_ARGS or attached:
+        if _sets_scope(arg):
             raise RuntimeError(
                 f"TOPDOWN_TOPLEV_EXTRA_ARGS must not set the measured scope ({arg}); "
                 "use --cpus, --system-wide or TOPDOWN_TOPLEV_CPU_TYPE"
