@@ -70,17 +70,29 @@ def collect(
     duration: Annotated[str, typer.Option("--duration", "-d", help="Duration (e.g. 30s, 5m)")] = "30s",
     label: Annotated[Optional[list[str]], typer.Option("--label", "-L", help="Label key=value")] = None,
     system_wide: Annotated[bool, typer.Option("--system-wide", help="System-wide profiling")] = False,
+    cpus: Annotated[Optional[str], typer.Option("--cpus", help="Count only these CPUs, e.g. 0-3,8 (toplev adds SMT siblings)")] = None,
     db_path: Annotated[Optional[str], typer.Option("--db", help="Database path")] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Output as JSON")] = False,
 ):
     """Collect Top-Down analysis data for a process."""
     from topdown.collector import make_runner, resolve_collector
+    from topdown.collector.cpus import parse_cpu_list, record_measured_scope, validate_online
     from topdown.collector.toplev import check_toplev_available, check_perf_permissions
     from topdown.collector.process_resolver import resolve_pids
 
     duration_secs = parse_duration(duration)
     user_labels = parse_label_args(label)
     config = get_config(db_path)
+
+    cpu_list = None
+    if cpus is not None:
+        if system_wide:
+            raise typer.BadParameter("Use either --cpus or --system-wide, not both")
+        try:
+            cpu_list = parse_cpu_list(cpus)
+            validate_online(cpu_list)
+        except ValueError as e:
+            raise typer.BadParameter(str(e))
 
     # Determine collector (auto-detect from arch or use config override)
     collector = resolve_collector(config)
@@ -153,7 +165,11 @@ def collect(
     )
 
     # Run collection (toplev on Intel, perf stat on ARM)
-    runner = make_runner(config, pids=pids if pids else None, system_wide=system_wide, level=level)
+    try:
+        runner = make_runner(config, pids=pids if pids else None, system_wide=system_wide, level=level, cpus=cpu_list)
+    except RuntimeError as e:
+        console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(1)
 
     console.print(f"Collecting level {level} data for {duration} (collector: {collector})...")
     start_time = time.time()
@@ -163,6 +179,7 @@ def collect(
         from topdown.collector.csv_parser import sample_scope_labels
 
         run.labels.update(sample_scope_labels(toplev_samples, config.toplev_cpu_type if collector == "toplev" else None))
+        record_measured_scope(run, runner)
     except RuntimeError as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(1)

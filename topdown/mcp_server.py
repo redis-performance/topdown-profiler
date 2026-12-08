@@ -576,6 +576,7 @@ def collect_topdown(
     duration_seconds: int = 30,
     system_wide: bool = False,
     labels: dict[str, str] | None = None,
+    cpus: str | None = None,
 ) -> str:
     """Collect Top-Down Microarchitecture Analysis data for a process.
 
@@ -588,6 +589,8 @@ def collect_topdown(
         duration_seconds: How long to collect data
         system_wide: If true, profile all CPUs system-wide
         labels: Optional dict of labels (e.g. {"git_branch": "unstable", "test_name": "set-get-100"})
+        cpus: Optional CPU list to count, e.g. "2-5" for the server's pinned CPUs
+            (toplev adds SMT siblings). The run records measured_scope and measured_cpus.
     """
     import time
     from datetime import datetime, timezone
@@ -601,6 +604,18 @@ def collect_topdown(
 
     config = get_config()
     collector = resolve_collector(config)
+
+    cpu_list = None
+    if cpus is not None:
+        from topdown.collector.cpus import parse_cpu_list, validate_online
+
+        if system_wide:
+            return "Error: use either cpus or system_wide, not both"
+        try:
+            cpu_list = parse_cpu_list(cpus)
+            validate_online(cpu_list)
+        except ValueError as e:
+            return f"Error: {e}"
 
     if collector == "stax":
         return "Stax collects sampling and scheduler data. Use collect_stax_profile with a PID; slot TMA is unavailable."
@@ -636,14 +651,19 @@ def collect_topdown(
     all_labels = merge_labels(auto_labels, labels or {})
 
     run = Run(process_name=process_name, level=level, system_wide=system_wide, labels=all_labels)
-    runner = make_runner(config, pids=pids or None, system_wide=system_wide, level=level)
+    try:
+        runner = make_runner(config, pids=pids or None, system_wide=system_wide, level=level, cpus=cpu_list)
+    except RuntimeError as e:
+        return f"Error: {e}"
 
     start_time = time.time()
     try:
         toplev_samples = runner.run_and_parse(duration_seconds)
         from topdown.collector.csv_parser import sample_scope_labels
+        from topdown.collector.cpus import record_measured_scope
 
         run.labels.update(sample_scope_labels(toplev_samples, config.toplev_cpu_type if collector == "toplev" else None))
+        record_measured_scope(run, runner)
     except RuntimeError as e:
         return f"Error running collection: {e}"
 

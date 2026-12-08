@@ -56,6 +56,7 @@ def make_runner(
     pids: list[int] | None,
     system_wide: bool,
     level: int,
+    cpus: list[int] | None = None,
 ):
     """Factory: return the right runner for the current platform/config.
 
@@ -64,8 +65,13 @@ def make_runner(
     On AMD x86_64 (default): ``UprofPcmRunner`` wrapping AMDuProfPcm.
     On Apple silicon: direct callers to the separate native Instruments CLI.
     Override with ``TOPDOWN_COLLECTOR`` env var or ``config.collector``.
+
+    ``cpus`` restricts toplev, perf stat and AMDuProfPcm to those CPUs
+    (toplev adds SMT siblings); ``None`` keeps each collector's default scope.
     """
     collector = resolve_collector(config)
+    if cpus and system_wide:
+        raise RuntimeError("Choose either system-wide or a CPU list, not both")
 
     if collector == "stax":
         raise RuntimeError("Stax is a sampling collector; use 'topdown stax record' or collect_stax_profile instead of slot TMA")
@@ -82,7 +88,7 @@ def make_runner(
                 "perf stat --topdown only supports L1; ignoring level=%d",
                 level,
             )
-        options = PerfStatOptions(pids=pids, system_wide=system_wide)
+        options = PerfStatOptions(pids=pids, system_wide=system_wide, cpus=cpus)
         return PerfStatRunner(options)
 
     if collector == "uprof_pcm":
@@ -98,6 +104,7 @@ def make_runner(
             pids=pids,
             system_wide=system_wide,
             uprof_pcm_path=getattr(config, "uprof_pcm_path", None),
+            cpus=cpus,
         )
         return UprofPcmRunner(options)
 
@@ -106,6 +113,8 @@ def make_runner(
             PerfStatAmdRunner, PerfStatAmdOptions,
         )
 
+        if cpus:
+            raise RuntimeError("The perf-stat AMD collector does not support a CPU list; install AMDuProfPcm")
         if level > 1:
             logger.warning(
                 "perf-stat AMD events produce L1 metrics only; ignoring level=%d",
@@ -118,5 +127,7 @@ def make_runner(
     from topdown.collector.toplev import ToplevRunner, ToplevOptions
 
     options = ToplevOptions(level=level, pids=pids, system_wide=system_wide,
-                            cpu_type=getattr(config, "toplev_cpu_type", None))
+                            cpu_type=getattr(config, "toplev_cpu_type", None),
+                            extra_args=list(getattr(config, "toplev_extra_args", None) or []),
+                            cpus=cpus)
     return ToplevRunner(config.toplev_path, options)

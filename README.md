@@ -155,6 +155,19 @@ topdown collect --process redis-server --level 3 --duration 30s \
   --label build_variant=release
 ```
 
+By default the Intel collector counts CPU 0 when given a process, and the AMD
+uProf collector counts every CPU. Pass `--cpus` with the CPUs the process is
+pinned to so only those are counted (toplev adds their SMT siblings):
+
+```bash
+topdown collect --process redis-server --cpus 2-5 --level 2 --duration 30s
+```
+
+Each run records what was actually counted in the `measured_scope`
+(`system`, `cpus` or `process`) and `measured_cpus` labels; `system_wide` is
+true only when every CPU was counted. CPU-scoped counters include anything
+else that runs on those CPUs, so keep them free of other work.
+
 ### Query
 
 ```bash
@@ -518,7 +531,7 @@ topdown query --bottleneck DRAM_Bound --min-pct 10
 Every run is tagged with auto-detected system labels plus user-supplied benchmark labels:
 
 ### Auto-detected (zero config)
-`arch`, `kernel_version`, `node`, `cpu`, `pmu_name`, `platform`, `comm`, `pid`, `collector`, `tma_level`, `pmu_tools_version` (Intel) / `perf_version` (ARM)
+`arch`, `kernel_version`, `node`, `cpu`, `pmu_name`, `platform`, `comm`, `pid`, `collector`, `tma_level`, `pmu_tools_version` (Intel) / `perf_version` (ARM), `measured_scope`, `measured_cpus`
 
 ### User-supplied (via `--label key=value`)
 `git_branch`, `git_hash`, `build_variant`, `compiler`, `test_name`, `client_tool`, `topology`, `dataset_name`, `tested_commands`, `tested_groups`, `github_org`, `github_repo`, `role`, `coordinator_version`, `thread_name`
@@ -734,6 +747,7 @@ topdown collect --process redis-server --level 2 --duration 30s
 | `TOPDOWN_DB_PATH` | SQLite database path | `~/.topdown/data.db` |
 | `TOPDOWN_TOPLEV_PATH` | Path to toplev.py (Intel only) | `toplev.py` |
 | `TOPDOWN_TOPLEV_CPU_TYPE` | Select one Intel hybrid PMU group (`core` or `atom`) | auto |
+| `TOPDOWN_TOPLEV_EXTRA_ARGS` | Extra toplev arguments, shell-quoted (e.g. `--nodes +Frontend_Bound*/3`) | — |
 | `TOPDOWN_PMU_TOOLS_DIR` | pmu-tools directory (Intel only) | — |
 | `TOPDOWN_COLLECTOR` | Collector backend: `toplev` (Intel), `perf_stat` (ARM), or auto-detect | auto |
 | `TOPDOWN_MCP_PROFILE` | MCP tool profile: `full` or `hosted` (remote-safe tools only) | `full` |

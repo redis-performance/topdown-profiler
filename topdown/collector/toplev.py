@@ -5,6 +5,7 @@ import signal
 import subprocess
 from dataclasses import dataclass, field
 
+from topdown.collector.cpus import format_cpu_list, scope_labels, with_smt_siblings
 from topdown.collector.csv_parser import ToplevSample, parse_output, sample_scope_labels
 
 logger = logging.getLogger(__name__)
@@ -18,12 +19,32 @@ class ToplevOptions:
     system_wide: bool = False
     extra_args: list[str] = field(default_factory=list)
     cpu_type: str | None = None
+    cpus: list[int] | None = None
 
 
 class ToplevRunner:
     def __init__(self, toplev_path: str, options: ToplevOptions):
         self.toplev_path = toplev_path
         self.options = options
+        self._measured_cpus: list[int] | None = None
+
+    def measured_cpus(self) -> list[int] | None:
+        """CPUs passed to ``-C``: the requested CPUs plus their SMT siblings."""
+        if self.options.cpus:
+            if self._measured_cpus is None:
+                self._measured_cpus = with_smt_siblings(self.options.cpus)
+            return self._measured_cpus
+        if self.options.pids:
+            return [0]
+        return None
+
+    def measured_scope(self) -> dict[str, str]:
+        cpus = self.measured_cpus()
+        if cpus is not None:
+            return scope_labels("cpus", cpus)
+        if self.options.system_wide:
+            return scope_labels("system")
+        return scope_labels("process")
 
     def build_command(self) -> list[str]:
         """Build the toplev command line."""
@@ -40,7 +61,9 @@ class ToplevRunner:
                 raise RuntimeError("TOPDOWN_TOPLEV_CPU_TYPE must be core or atom")
             cmd.extend(["--cputype", self.options.cpu_type])
 
-        if self.options.pids:
+        if self.options.cpus:
+            cmd.extend(["-C", format_cpu_list(self.measured_cpus())])
+        elif self.options.pids:
             # Use -C 0 (CPU-pinned) instead of --pid for processes running
             # inside Docker containers with cgroup namespaces. toplev's
             # --pid mode fails to find threads for cgroup-scoped processes
