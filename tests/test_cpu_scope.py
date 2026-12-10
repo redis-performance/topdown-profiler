@@ -1,7 +1,9 @@
 """CPU scope: --cpus reaches each scope-forcing collector and runs record what was counted."""
 
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -182,12 +184,14 @@ def collect_env(sysfs, tmp_path, monkeypatch):
 
     real_make_runner = collector.make_runner
     calls = []
+    env = SimpleNamespace(calls=calls, stub_uprof=True)
 
     def make_runner(*args, **kwargs):
         runner = real_make_runner(*args, **kwargs)
         calls.append(runner)
         if isinstance(runner, UprofPcmRunner):
-            monkeypatch.setattr(runner, "run_and_parse", lambda duration: _parsed())
+            if env.stub_uprof:
+                monkeypatch.setattr(runner, "run_and_parse", lambda duration: _parsed())
         else:
             monkeypatch.setattr(runner, "run", lambda duration: ("", CAPTURE))
         return runner
@@ -201,7 +205,8 @@ def collect_env(sysfs, tmp_path, monkeypatch):
     monkeypatch.setattr("topdown.collector.process_resolver.resolve_pids", lambda *a: [42])
     monkeypatch.setattr("topdown.collector.labels.collect_auto_labels", lambda *a, **k: {})
     monkeypatch.setattr("topdown.collector.make_runner", make_runner)
-    return SimpleNamespace(path=path, calls=calls)
+    env.path = path
+    return env
 
 
 def _parsed():
@@ -245,6 +250,56 @@ def test_stored_run_describes_what_was_counted(interface, collector, cpus, expec
     run = _stored_run(collect_env.path)
     assert run.labels["measured_cpus"] == expected_cpus
     assert run.system_wide is system_wide
+
+
+def test_uprof_cpus_run_stores_real_capture_of_requested_core(collect_env, monkeypatch, tmp_path):
+    """Real uProf 6.0.1520 capture (EPYC 9R14) of ``-c core=3`` with a busy loop on core 3."""
+    from typer.testing import CliRunner
+    from topdown.cli import app
+    from topdown.storage.sqlite_backend import SQLiteBackend
+
+    capture = (Path(__file__).parent / "test_data/uprof_pcm_6.0_core3_busy.csv").read_text()
+    fake = tmp_path / "AMDuProfPcm"
+    fake.write_text("#!/bin/sh\n")
+    fake.chmod(0o755)
+    real_popen = subprocess.Popen
+    commands = []
+
+    def popen(cmd, **kwargs):
+        if cmd[0] != str(fake):
+            return real_popen(cmd, **kwargs)
+        commands.append(cmd)
+        # uProf 6.x leaves the -o file empty and writes <path>-timeseries.csv.
+        Path(cmd[cmd.index("-o") + 1] + "-timeseries.csv").write_text(capture)
+        proc = MagicMock(returncode=0)
+        proc.communicate.return_value = ("", "")
+        return proc
+
+    collect_env.stub_uprof = False
+    monkeypatch.setattr("topdown.collector.uprof_pcm.shutil.which", lambda name: str(fake))
+    monkeypatch.setenv("TOPDOWN_COLLECTOR", "uprof_pcm")
+    monkeypatch.setattr("topdown.collector.uprof_pcm.subprocess.Popen", popen)
+    result = CliRunner().invoke(app, ["collect", "--process", "redis-server", "--duration", "1s", "--cpus", "3"])
+    assert result.exit_code == 0, result.output
+
+    (cmd,) = commands
+    assert cmd[cmd.index("-c") + 1] == "core=3" and "-a" not in cmd
+    run = _stored_run(collect_env.path)
+    assert run.labels["measured_cpus"] == "3" and run.system_wide is False
+    backend = SQLiteBackend(collect_env.path)
+    backend.initialize()
+    try:
+        values = {}
+        for s in backend.get_samples(run.run_id):
+            values.setdefault(s.metric_name, []).append(s.value)
+    finally:
+        backend.close()
+    assert len(values["Retiring"]) == 9
+    means = {k: sum(v) / len(v) for k, v in values.items()}
+    assert means["Retiring"] == pytest.approx(36.83, abs=0.05)
+    assert means["Backend_Bound"] == pytest.approx(62.83, abs=0.05)
+    assert means["Backend_Bound.Memory_Bound"] == pytest.approx(53.40, abs=0.05)
+    assert means["Frontend_Bound"] < 1.0
 
 
 @pytest.mark.parametrize("args,message", [

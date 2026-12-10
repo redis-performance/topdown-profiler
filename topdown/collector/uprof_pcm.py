@@ -242,7 +242,7 @@ class UprofPcmRunner:
                 f"AMDuProfPcm exited with status {proc.returncode}: {err}{hint}"
             )
 
-        return output_path
+        return _resolve_report_path(output_path)
 
     def run_and_parse(self, duration_seconds: int) -> list[ToplevSample]:
         """Run AMDuProfPcm and return parsed samples."""
@@ -266,6 +266,24 @@ class UprofPcmRunner:
         )
         logger.info("Parsed %d samples from AMDuProfPcm output", len(samples))
         return samples
+
+
+def _resolve_report_path(output_path: str) -> str:
+    """Return the file AMDuProfPcm actually wrote for ``-o output_path``.
+
+    uProf 6.x writes the time-series report to ``<output_path>-timeseries.csv``
+    and leaves ``output_path`` itself empty; uProf 5.x writes ``output_path``.
+    """
+    timeseries_path = output_path + "-timeseries.csv"
+    if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+        return output_path
+    if os.path.exists(timeseries_path):
+        try:
+            os.unlink(output_path)
+        except OSError:
+            pass
+        return timeseries_path
+    return output_path
 
 
 # ── parser ──────────────────────────────────────────────────────────
