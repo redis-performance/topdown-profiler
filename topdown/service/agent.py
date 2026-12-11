@@ -93,6 +93,9 @@ class CollectionAgent:
         from topdown.collector.csv_parser import sample_scope_labels
 
         run.labels.update(sample_scope_labels(toplev_samples, self.config.toplev_cpu_type if collector == "toplev" else None))
+        from topdown.collector.cpus import record_measured_scope
+
+        record_measured_scope(run, runner)
         elapsed = time.time() - start
 
         run.ended_at = datetime.now(timezone.utc)

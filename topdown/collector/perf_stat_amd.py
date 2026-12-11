@@ -90,6 +90,13 @@ class PerfStatAmdRunner:
         cmd.extend(self.options.extra_args)
         return cmd
 
+    def measured_scope(self) -> dict[str, str]:
+        from topdown.collector.cpus import scope_labels
+
+        if not self.options.pids and self.options.system_wide:
+            return scope_labels("system")
+        return scope_labels("process")
+
     def run(self, duration_seconds: int) -> tuple[str, str]:
         """Run perf stat for the given duration and return (stdout, stderr)."""
         cmd = self.build_command()

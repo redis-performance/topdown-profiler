@@ -5,6 +5,7 @@ import signal
 import subprocess
 from dataclasses import dataclass, field
 
+from topdown.collector.cpus import format_cpu_list, pmu_cpus, scope_labels, with_smt_siblings
 from topdown.collector.csv_parser import ToplevSample, parse_output, sample_scope_labels
 
 logger = logging.getLogger(__name__)
@@ -18,12 +19,76 @@ class ToplevOptions:
     system_wide: bool = False
     extra_args: list[str] = field(default_factory=list)
     cpu_type: str | None = None
+    cpus: list[int] | None = None
+
+
+# Only node-set tuning options may be passed through; the TMA level comes from --level so the stored
+# run level stays truthful. toplev forwards unknown options to perf (e.g. --tid) and accepts
+# abbreviated or bundled forms, so anything outside this list could change what is counted while
+# the run records the wrapper's scope. --no-multiplex can rerun the workload once per counter group,
+# producing different measurement windows and potentially exceeding the wrapper timeout.
+_TUNING_WITH_VALUE = ("--nodes", "--metric-group", "--idle-threshold")
+_TUNING_FLAGS = ("--pinned", "--verbose", "-v", "--no-desc")
+
+
+def _reject_scope_args(extra_args: list[str]) -> None:
+    pending = None
+    for arg in extra_args:
+        if pending:
+            if arg.startswith("-"):
+                # argparse treats a separate dash-prefixed token as a new option.
+                raise RuntimeError(f"TOPDOWN_TOPLEV_EXTRA_ARGS: write {pending}={arg}, not '{pending} {arg}'")
+            pending = None
+            continue
+        name = arg.split("=", 1)[0]
+        if name in _TUNING_WITH_VALUE:
+            pending = None if "=" in arg else name
+        elif arg not in _TUNING_FLAGS:
+            raise RuntimeError(
+                f"TOPDOWN_TOPLEV_EXTRA_ARGS accepts only node-set options "
+                f"({', '.join(_TUNING_WITH_VALUE + _TUNING_FLAGS)}); got {arg}. "
+                "Set the level with --level and the scope with --cpus, --system-wide or TOPDOWN_TOPLEV_CPU_TYPE"
+            )
+    if pending:
+        raise RuntimeError(f"TOPDOWN_TOPLEV_EXTRA_ARGS: {pending} needs a value")
 
 
 class ToplevRunner:
     def __init__(self, toplev_path: str, options: ToplevOptions):
         self.toplev_path = toplev_path
         self.options = options
+        self._measured_cpus: list[int] | None = None
+        _reject_scope_args(options.extra_args)
+        if options.cpus and options.cpu_type:
+            covered = pmu_cpus(options.cpu_type)
+            outside = sorted(set(options.cpus) - set(covered)) if covered is not None else []
+            if outside:
+                raise RuntimeError(
+                    f"CPU(s) {format_cpu_list(outside)} are not {options.cpu_type} CPUs, "
+                    f"so toplev --cputype {options.cpu_type} would not count them"
+                )
+
+    def measured_cpus(self) -> list[int] | None:
+        """CPUs passed to ``-C``: the requested CPUs plus their SMT siblings."""
+        if self.options.cpus:
+            if self._measured_cpus is None:
+                self._measured_cpus = with_smt_siblings(self.options.cpus)
+            return self._measured_cpus
+        if self.options.pids:
+            return [0]
+        return None
+
+    def measured_scope(self) -> dict[str, str]:
+        cpus = self.measured_cpus()
+        if cpus is not None:
+            return scope_labels("cpus", cpus)
+        if self.options.system_wide:
+            # On a hybrid host --cputype counts only that PMU's CPUs, not the whole machine.
+            covered = pmu_cpus(self.options.cpu_type) if self.options.cpu_type else None
+            if covered is not None:
+                return scope_labels("cpus", covered)
+            return scope_labels("system")
+        return scope_labels("process")
 
     def build_command(self) -> list[str]:
         """Build the toplev command line."""
@@ -40,7 +105,9 @@ class ToplevRunner:
                 raise RuntimeError("TOPDOWN_TOPLEV_CPU_TYPE must be core or atom")
             cmd.extend(["--cputype", self.options.cpu_type])
 
-        if self.options.pids:
+        if self.options.cpus:
+            cmd.extend(["-C", format_cpu_list(self.measured_cpus())])
+        elif self.options.pids:
             # Use -C 0 (CPU-pinned) instead of --pid for processes running
             # inside Docker containers with cgroup namespaces. toplev's
             # --pid mode fails to find threads for cgroup-scoped processes

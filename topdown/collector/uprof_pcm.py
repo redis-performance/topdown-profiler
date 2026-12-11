@@ -44,6 +44,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from topdown.collector.cpus import format_cpu_list, scope_labels
 from topdown.collector.csv_parser import ToplevSample
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,7 @@ class UprofPcmOptions:
     # Default off for backward compatibility with pipeline_util-only use.
     passthrough_unmapped: bool = False
     extra_args: list[str] = field(default_factory=list)
+    cpus: list[int] | None = None
 
 
 class UprofPcmRunner:
@@ -158,19 +160,29 @@ class UprofPcmRunner:
           -m <group>   Metric group(s) to collect (comma-separated).
           -a           All cores (system-wide). AMDuProfPcm pipeline_util
                        requires this for time-series metric rows.
+          -c core=<l>  Only the listed cores, replacing -a when cpus is set.
           -d <sec>     Collection duration.
           -o <csv>     Output CSV file path.
         """
         binary = self._locate_binary()
+        if self.options.cpus:
+            scope = ["-c", f"core={format_cpu_list(self.options.cpus)}"]
+        else:
+            scope = ["-a"]
         cmd = [
             binary,
             "-m", self.options.metric_group,
-            "-a",                       # system-wide
+            *scope,
             "-d", str(duration_seconds),
             "-o", output_path,
         ]
         cmd.extend(self.options.extra_args)
         return cmd
+
+    def measured_scope(self) -> dict[str, str]:
+        if self.options.cpus:
+            return scope_labels("cpus", self.options.cpus)
+        return scope_labels("system")
 
     def run(self, duration_seconds: int) -> str:
         """Run AMDuProfPcm for a duration and return the CSV output path.
@@ -178,7 +190,7 @@ class UprofPcmRunner:
         If PIDs were specified (not supported by AMDuProfPcm system-wide
         metric collection), log a warning and still run system-wide.
         """
-        if self.options.pids:
+        if self.options.pids and not self.options.cpus:
             logger.warning(
                 "AMDuProfPcm does not support per-PID time-series metric "
                 "collection for group %r; running system-wide instead. "
@@ -230,7 +242,7 @@ class UprofPcmRunner:
                 f"AMDuProfPcm exited with status {proc.returncode}: {err}{hint}"
             )
 
-        return output_path
+        return _resolve_report_path(output_path)
 
     def run_and_parse(self, duration_seconds: int) -> list[ToplevSample]:
         """Run AMDuProfPcm and return parsed samples."""
@@ -254,6 +266,24 @@ class UprofPcmRunner:
         )
         logger.info("Parsed %d samples from AMDuProfPcm output", len(samples))
         return samples
+
+
+def _resolve_report_path(output_path: str) -> str:
+    """Return the file AMDuProfPcm actually wrote for ``-o output_path``.
+
+    uProf 6.x writes the time-series report to ``<output_path>-timeseries.csv``
+    and leaves ``output_path`` itself empty; uProf 5.x writes ``output_path``.
+    """
+    timeseries_path = output_path + "-timeseries.csv"
+    if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+        return output_path
+    if os.path.exists(timeseries_path):
+        try:
+            os.unlink(output_path)
+        except OSError:
+            pass
+        return timeseries_path
+    return output_path
 
 
 # ── parser ──────────────────────────────────────────────────────────

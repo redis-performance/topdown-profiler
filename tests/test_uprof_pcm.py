@@ -172,6 +172,43 @@ class TestRealV5Format:
         assert "IPC" not in names
 
 
+class TestRealV6CoreScoped:
+    """uProf 6.0.1520 on EPYC 9R14 (Zen 4): -c core=3 (busy loop) vs -c core=10 (idle)."""
+
+    def _first_row(self, name):
+        samples = parse_uprof_pcm_output((TEST_DATA_DIR / name).read_text())
+        assert len({s.timestamp for s in samples}) == 9
+        return {s.metric_name: s.value for s in samples if s.timestamp == 0.0}
+
+    def test_busy_and_idle_cores_differ(self):
+        busy = self._first_row("uprof_pcm_6.0_core3_busy.csv")
+        idle = self._first_row("uprof_pcm_6.0_core10_idle.csv")
+        assert busy["Retiring"] == pytest.approx(36.809)
+        assert busy["Backend_Bound"] == pytest.approx(62.804)
+        assert busy["Frontend_Bound.Fetch_Latency"] == pytest.approx(0.330)
+        assert idle["Frontend_Bound"] == pytest.approx(81.689)
+        assert idle["Retiring"] == pytest.approx(10.872)
+        assert len(busy) == len(idle) == 12
+
+
+class TestReportPath:
+    def test_uprof6_timeseries_sidecar_is_used(self, tmp_path):
+        from topdown.collector.uprof_pcm import _resolve_report_path
+
+        out = tmp_path / "out.csv"
+        out.write_text("")
+        (tmp_path / "out.csv-timeseries.csv").write_text("data")
+        assert _resolve_report_path(str(out)) == str(out) + "-timeseries.csv"
+        assert not out.exists()
+
+    def test_uprof5_output_path_is_kept(self, tmp_path):
+        from topdown.collector.uprof_pcm import _resolve_report_path
+
+        out = tmp_path / "out.csv"
+        out.write_text("data")
+        assert _resolve_report_path(str(out)) == str(out)
+
+
 # ── canonicalization: individual column headers ─────────────────────
 
 

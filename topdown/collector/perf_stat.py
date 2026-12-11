@@ -16,6 +16,7 @@ import signal
 import subprocess
 from dataclasses import dataclass, field
 
+from topdown.collector.cpus import format_cpu_list, scope_labels
 from topdown.collector.csv_parser import ToplevSample
 
 logger = logging.getLogger(__name__)
@@ -65,6 +66,7 @@ class PerfStatOptions:
     pids: list[int] | None = None
     system_wide: bool = False
     extra_args: list[str] = field(default_factory=list)
+    cpus: list[int] | None = None
 
 
 class PerfStatRunner:
@@ -97,7 +99,9 @@ class PerfStatRunner:
         ]
 
         is_arm = platform.machine() in ("aarch64", "arm64")
-        if is_arm and not (self.options.pids and self.arm_scope == "process"):
+        if self.options.cpus:
+            cmd.extend(["-a", "-C", format_cpu_list(self.options.cpus)])
+        elif is_arm and not (self.options.pids and self.arm_scope == "process"):
             cmd.append("-a")
         elif self.options.pids:
             pid_str = ",".join(str(p) for p in self.options.pids)
@@ -107,6 +111,18 @@ class PerfStatRunner:
 
         cmd.extend(self.options.extra_args)
         return cmd
+
+    def measured_scope(self) -> dict[str, str]:
+        import platform
+
+        if self.options.cpus:
+            return scope_labels("cpus", self.options.cpus)
+        is_arm = platform.machine() in ("aarch64", "arm64")
+        if is_arm and not (self.options.pids and self.arm_scope == "process"):
+            return scope_labels("system")
+        if self.options.pids:
+            return scope_labels("process")
+        return scope_labels("system" if self.options.system_wide else "process")
 
     def probe_arm_process_scope(self, seconds: float = 1.6) -> bool:
         """Whether ``perf stat --topdown -p <pids>`` returns values on this ARM host.
@@ -145,10 +161,10 @@ class PerfStatRunner:
         """
         import platform
 
-        if self.options.pids and platform.machine() in ("aarch64", "arm64"):
+        if self.options.pids and not self.options.cpus and platform.machine() in ("aarch64", "arm64"):
             self.probe_arm_process_scope()
         cmd = self.build_command()
-        use_sleep_workload = not self.options.pids
+        use_sleep_workload = bool(self.options.cpus) or not self.options.pids
         if use_sleep_workload:
             cmd.extend(["--", "sleep", str(duration_seconds)])
         logger.info("Running: %s", " ".join(cmd))
