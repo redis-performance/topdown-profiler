@@ -78,16 +78,16 @@ def test_toplev_default_scope_is_unchanged_and_recorded(options, argv, scope):
 def test_toplev_extra_args_come_from_env(monkeypatch):
     from topdown.collector import make_runner
 
-    monkeypatch.setenv("TOPDOWN_TOPLEV_EXTRA_ARGS", "--nodes '+Frontend_Bound*/3' --no-multiplex")
+    monkeypatch.setenv("TOPDOWN_TOPLEV_EXTRA_ARGS", "--nodes '+Frontend_Bound*/3' --pinned")
     config = TopdownConfig.from_env()
     config.collector = "toplev"
     cmd = make_runner(config, [42], False, 2).build_command()
-    assert cmd[-3:] == ["--nodes", "+Frontend_Bound*/3", "--no-multiplex"]
+    assert cmd[-3:] == ["--nodes", "+Frontend_Bound*/3", "--pinned"]
 
 
 @pytest.mark.parametrize("extra", ["-C 8", "-C8", "--cpu=8", "-a", "--core S0-C0", "--pid 7", "-p123",
                                    "--cputype=core", "--cputype atom", "-vC8", "--cput=core", "--al",
-                                   "--tid=123", "--import old.csv", "sleep", "-l1", "--level=3"])
+                                   "--tid=123", "--import old.csv", "sleep", "-l1", "--level=3", "--no-multiplex"])
 def test_toplev_extra_args_cannot_change_the_scope(extra):
     with pytest.raises(RuntimeError, match="accepts only node-set options"):
         ToplevRunner("toplev.py", ToplevOptions(cpus=[2], extra_args=extra.split()))
@@ -104,7 +104,7 @@ def test_toplev_extra_args_reject_values_toplev_cannot_parse(extra, message):
 
 def test_toplev_extra_args_allow_node_tuning(sysfs):
     extra = ["--nodes=-Frontend_Bound", "--nodes", "+Backend_Bound", "--metric-group", "TopdownL1",
-             "--idle-threshold=5", "--no-multiplex", "--pinned", "-v"]
+             "--idle-threshold=5", "--pinned", "-v"]
     assert ToplevRunner("toplev.py", ToplevOptions(cpus=[2], extra_args=extra)).build_command()[-len(extra):] == extra
 
 

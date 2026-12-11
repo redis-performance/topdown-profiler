@@ -25,9 +25,10 @@ class ToplevOptions:
 # Only node-set tuning options may be passed through; the TMA level comes from --level so the stored
 # run level stays truthful. toplev forwards unknown options to perf (e.g. --tid) and accepts
 # abbreviated or bundled forms, so anything outside this list could change what is counted while
-# the run records the wrapper's scope.
+# the run records the wrapper's scope. --no-multiplex can rerun the workload once per counter group,
+# producing different measurement windows and potentially exceeding the wrapper timeout.
 _TUNING_WITH_VALUE = ("--nodes", "--metric-group", "--idle-threshold")
-_TUNING_FLAGS = ("--no-multiplex", "--pinned", "--verbose", "-v", "--no-desc")
+_TUNING_FLAGS = ("--pinned", "--verbose", "-v", "--no-desc")
 
 
 def _reject_scope_args(extra_args: list[str]) -> None:

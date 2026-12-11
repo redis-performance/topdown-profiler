@@ -749,7 +749,7 @@ topdown collect --process redis-server --level 2 --duration 30s
 | `TOPDOWN_DB_PATH` | SQLite database path | `~/.topdown/data.db` |
 | `TOPDOWN_TOPLEV_PATH` | Path to toplev.py (Intel only) | `toplev.py` |
 | `TOPDOWN_TOPLEV_CPU_TYPE` | Select one Intel hybrid PMU group (`core` or `atom`) | auto |
-| `TOPDOWN_TOPLEV_EXTRA_ARGS` | Extra toplev node-set arguments, shell-quoted (e.g. `--nodes +Frontend_Bound*/3`). Allowed: `--nodes`, `--metric-group`, `--idle-threshold`, `--no-multiplex`, `--pinned`, `-v`; write dash-prefixed values as `--nodes=-X`. Level and scope options are rejected (use `--level`, `--cpus`) | — |
+| `TOPDOWN_TOPLEV_EXTRA_ARGS` | Extra toplev node-set arguments, shell-quoted (e.g. `--nodes +Frontend_Bound*/3`). Allowed: `--nodes`, `--metric-group`, `--idle-threshold`, `--pinned`, `-v`; write dash-prefixed values as `--nodes=-X`. Level and scope options are rejected (use `--level`, `--cpus`) | — |
 | `TOPDOWN_PMU_TOOLS_DIR` | pmu-tools directory (Intel only) | — |
 | `TOPDOWN_COLLECTOR` | Collector backend: `toplev` (Intel), `perf_stat` (ARM), or auto-detect | auto |
 | `TOPDOWN_MCP_PROFILE` | MCP tool profile: `full` or `hosted` (remote-safe tools only) | `full` |
